@@ -461,6 +461,34 @@ def test_autobatcher_uses_max_memory_padding_07():
     assert ts_ev_no_ab._make_static_autobatcher(n_systems=5) is False
     assert ts_ev_no_ab._make_optimize_autobatcher(n_groups=5) is False
 
+    # Effective probe atom cap prevents small batches from probing 500k atoms
+    assert ts_ev._effective_max_atoms_to_try(25) < 200
+    assert ts_ev._effective_max_atoms_to_try(200_000) == ts_ev.max_atoms_to_try
+
+
+def test_single_point_raw_forces_consistent_with_fixatoms():
+    slab = _make_test_slab().slab
+    slab += Atoms(
+        "H",
+        positions=[[slab.positions[-1, 0], slab.positions[-1, 1], slab.positions[:, 2].max() + 1.8]],
+    )
+    slab.set_constraint(FixAtoms(indices=[0, 1, 2, 3]))
+
+    a_ase = slab.copy()
+    a_ts = slab.copy()
+    ase_ev = ASEEvaluator(calculator=AnalyticalASECalculator())
+    ts_ev = TorchSimEvaluator(model=AnalyticalTorchSimModel(), autobatch=False)
+
+    r_ase = ase_ev.eval_single_point(a_ase)
+    r_ts = ts_ev.eval_single_point(a_ts)
+    # Returned dict contains raw unconstrained forces matching between ASE and TorchSim
+    assert r_ts["energy"] == pytest.approx(r_ase["energy"], abs=1e-6)
+    np.testing.assert_allclose(r_ts["forces"], r_ase["forces"], atol=1e-6)
+    # Atoms.get_forces() still respects FixAtoms via SinglePointCalculator
+    np.testing.assert_allclose(a_ase.get_forces()[:4], 0.0, atol=1e-12)
+    np.testing.assert_allclose(a_ts.get_forces()[:4], 0.0, atol=1e-12)
+    np.testing.assert_allclose(a_ts.get_forces(), a_ase.get_forces(), atol=1e-6)
+
 
 def test_reaction_network_direct_evaluation():
     surface = _make_test_slab()

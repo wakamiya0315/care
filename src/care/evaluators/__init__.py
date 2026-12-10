@@ -175,7 +175,7 @@ class UniversalEvaluator(ABC):
             for atoms in atoms_list:
                 self._assign_calculator(atoms)
                 energy = float(atoms.get_potential_energy())
-                forces = atoms.get_forces().astype(float, copy=True)
+                forces = atoms.get_forces(apply_constraint=False).astype(float, copy=True)
                 entry: dict[str, Any] = {"energy": energy, "forces": forces}
                 sp_kwargs: dict[str, Any] = {"energy": energy, "forces": forces}
                 try:

@@ -7,6 +7,7 @@ standard AutoBatchers (``BinningAutoBatcher`` / ``InFlightAutoBatcher``).
 """
 
 from collections.abc import Sequence
+import math
 from typing import Any, Optional, Union
 import warnings
 
@@ -40,6 +41,7 @@ try:
         DEFAULT_OOM_ERROR_MESSAGES,
         BinningAutoBatcher,
         InFlightAutoBatcher,
+        calculate_memory_scalers,
     )
     from torch_sim.constraints import FixAtoms as TSFixAtoms
     from torch_sim.models.interface import ModelInterface
@@ -302,12 +304,70 @@ class TorchSimEvaluator(UniversalEvaluator):
             return False
         return True
 
+    def _effective_max_atoms_to_try(self, total_atoms: Optional[int]) -> int:
+        """Cap AutoBatcher OOM probing to the atom budget actually needed for this batch.
+
+        TorchSim's ``determine_max_batch_size`` steps back two geometric increments
+        (``scale_factor**2``) from OOM and multiplies by ``max_memory_padding``.
+        Capping ``max_atoms_to_try`` at ``ceil(total_atoms * scale^2 / padding)``
+        prevents tiny batches (e.g. a few gas molecules) from probing tens of
+        thousands of replicated systems while still triggering OOM whenever the
+        requested batch exceeds the VRAM budget.
+        """
+        if total_atoms is None or total_atoms <= 0:
+            return self.max_atoms_to_try
+        needed = int(
+            math.ceil(
+                total_atoms
+                * (self.memory_scaling_factor ** 2)
+                / self.max_memory_padding
+            )
+        )
+        return min(self.max_atoms_to_try, max(needed, total_atoms))
+
+    def _split_by_scaler_regime(
+        self, atoms_list: list[Atoms], *, scaler_override: Optional[float] = None
+    ) -> list[list[int]]:
+        """Group heterogeneous batches (e.g. vacuum-box gas + dense slabs) by scaler regime.
+
+        Under ``n_atoms_x_density``, a 2-atom gas molecule in a 20 Å box can have a
+        metric >1000x smaller than a metal slab, which causes TorchSim's min/max
+        estimator to under-batch the slabs. Splitting only when the scaler span
+        exceeds 20x keeps homogeneous batches in one pass while preserving full
+        GPU utilization on mixed batches.
+        """
+        n = len(atoms_list)
+        if (
+            n <= 1
+            or not self.autobatch
+            or self.max_memory_scaler is not None
+            or scaler_override is not None
+            or self._torch_device.type != "cuda"
+        ):
+            return [list(range(n))]
+
+        state = self._atoms_list_to_state(atoms_list, include_constraints=False)
+        scalers = calculate_memory_scalers(
+            state, memory_scales_with=self.memory_scales_with, cutoff=self.cutoff
+        )
+        pos_scalers = [s for s in scalers if s > 0]
+        if not pos_scalers or (max(pos_scalers) / min(pos_scalers)) <= 20.0:
+            return [list(range(n))]
+
+        log_base = math.log(20.0)
+        buckets: dict[int, list[int]] = {}
+        for idx, s in enumerate(scalers):
+            key = int(math.floor(math.log(max(s, 1e-9)) / log_base))
+            buckets.setdefault(key, []).append(idx)
+        return [buckets[k] for k in sorted(buckets)]
+
     def _make_static_autobatcher(
         self,
         n_systems: int,
         *,
         model: Optional["ModelInterface"] = None,
         scaler_override: Optional[float] = None,
+        total_atoms: Optional[int] = None,
     ) -> Union["BinningAutoBatcher", bool]:
         if not self._can_use_autobatcher(n_systems, scaler_override=scaler_override):
             return False
@@ -318,7 +378,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             max_memory_scaler=(
                 scaler_override if scaler_override is not None else self.max_memory_scaler
             ),
-            max_atoms_to_try=self.max_atoms_to_try,
+            max_atoms_to_try=self._effective_max_atoms_to_try(total_atoms),
             memory_scaling_factor=self.memory_scaling_factor,
             max_memory_padding=self.max_memory_padding,
             oom_error_message=self.oom_error_message,
@@ -330,6 +390,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         *,
         model: Optional["ModelInterface"] = None,
         scaler_override: Optional[float] = None,
+        total_atoms: Optional[int] = None,
     ) -> Union["InFlightAutoBatcher", bool]:
         if not self._can_use_autobatcher(n_groups, scaler_override=scaler_override):
             return False
@@ -340,7 +401,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             max_memory_scaler=(
                 scaler_override if scaler_override is not None else self.max_memory_scaler
             ),
-            max_atoms_to_try=self.max_atoms_to_try,
+            max_atoms_to_try=self._effective_max_atoms_to_try(total_atoms),
             memory_scaling_factor=self.memory_scaling_factor,
             max_memory_padding=self.max_memory_padding,
             oom_error_message=self.oom_error_message,
@@ -384,47 +445,53 @@ class TorchSimEvaluator(UniversalEvaluator):
         if not atoms_list:
             return []
 
-        state = self._atoms_list_to_state(atoms_list, include_constraints=False)
-        batcher = self._make_static_autobatcher(
-            len(atoms_list), scaler_override=scaler_override
-        )
-        raw_props = ts.static(
-            state,
-            self.model,
-            autobatcher=batcher,
-            pbar=self.pbar,
-        )
-        if isinstance(batcher, BinningAutoBatcher):
-            self.last_max_memory_scaler = batcher.max_memory_scaler
+        buckets = self._split_by_scaler_regime(atoms_list, scaler_override=scaler_override)
+        ordered_results: list[Optional[dict[str, Any]]] = [None] * len(atoms_list)
 
-        results: list[dict[str, Any]] = []
-        for atoms, prop in zip(atoms_list, raw_props):
-            energy = float(prop["potential_energy"].detach().cpu().reshape(-1)[0].item())
-            entry: dict[str, Any] = {"energy": energy}
+        for bucket_indices in buckets:
+            bucket_atoms = [atoms_list[i] for i in bucket_indices]
+            state = self._atoms_list_to_state(bucket_atoms, include_constraints=False)
+            batcher = self._make_static_autobatcher(
+                len(bucket_atoms),
+                scaler_override=scaler_override,
+                total_atoms=state.n_atoms,
+            )
+            raw_props = ts.static(
+                state,
+                self.model,
+                autobatcher=batcher,
+                pbar=self.pbar,
+            )
+            if isinstance(batcher, BinningAutoBatcher):
+                self.last_max_memory_scaler = batcher.max_memory_scaler
 
-            sp_kwargs: dict[str, Any] = {"energy": energy}
-            if "forces" in prop and self.model.compute_forces:
-                forces = prop["forces"].detach().cpu().numpy().astype(float, copy=False)
-                entry["forces"] = forces
-                sp_kwargs["forces"] = forces
-            if "stress" in prop and self.model.compute_stress:
-                stress_tensor = prop["stress"].detach().cpu().numpy()
-                if stress_tensor.ndim == 3 and stress_tensor.shape[0] == 1:
-                    stress_tensor = stress_tensor[0]
-                if stress_tensor.shape == (3, 3) and not np.isnan(stress_tensor).any():
-                    entry["stress"] = stress_tensor.astype(float, copy=False)
-                    if np.all(atoms.pbc):
-                        sp_kwargs["stress"] = _tensor_stress_to_voigt(stress_tensor)
+            for orig_idx, atoms, prop in zip(bucket_indices, bucket_atoms, raw_props):
+                energy = float(prop["potential_energy"].detach().cpu().reshape(-1)[0].item())
+                entry: dict[str, Any] = {"energy": energy}
 
-            if attach_calculator:
-                atoms.calc = SinglePointCalculator(atoms, **sp_kwargs)
-            elif self.del_traj:
-                atoms.calc = None
+                sp_kwargs: dict[str, Any] = {"energy": energy}
+                if "forces" in prop and self.model.compute_forces:
+                    forces = prop["forces"].detach().cpu().numpy().astype(float, copy=False)
+                    entry["forces"] = forces
+                    sp_kwargs["forces"] = forces
+                if "stress" in prop and self.model.compute_stress:
+                    stress_tensor = prop["stress"].detach().cpu().numpy()
+                    if stress_tensor.ndim == 3 and stress_tensor.shape[0] == 1:
+                        stress_tensor = stress_tensor[0]
+                    if stress_tensor.shape == (3, 3) and not np.isnan(stress_tensor).any():
+                        entry["stress"] = stress_tensor.astype(float, copy=False)
+                        if np.all(atoms.pbc):
+                            sp_kwargs["stress"] = _tensor_stress_to_voigt(stress_tensor)
 
-            results.append(entry)
+                if attach_calculator:
+                    atoms.calc = SinglePointCalculator(atoms, **sp_kwargs)
+                elif self.del_traj:
+                    atoms.calc = None
+
+                ordered_results[orig_idx] = entry
 
         self._clear_cuda_cache()
-        return results
+        return [r for r in ordered_results if r is not None]
 
     def eval_single_point(
         self, x: Union[Atoms, list[Atoms]], **kwargs
@@ -492,54 +559,65 @@ class TorchSimEvaluator(UniversalEvaluator):
                 energies[idx] = res["energy"]
 
         if free_indices:
-            free_atoms = [atoms_list[i] for i in free_indices]
-            state = self._atoms_list_to_state(free_atoms, include_constraints=True)
-            batcher = self._make_optimize_autobatcher(
-                len(free_atoms), scaler_override=estimated_scaler
+            free_atoms_all = [atoms_list[i] for i in free_indices]
+            buckets = self._split_by_scaler_regime(
+                free_atoms_all, scaler_override=estimated_scaler
             )
             eff_swaps = max(1, min(self.steps_between_swaps, self.max_steps))
             if self.max_steps % eff_swaps != 0 and self.max_steps < 20:
                 eff_swaps = 1
 
-            final_state = ts.optimize(
-                state,
-                self.model,
-                optimizer=self._resolve_ts_optimizer(),
-                convergence_fn=generate_force_convergence_fn(self.fmax),
-                max_steps=self.max_steps,
-                steps_between_swaps=eff_swaps,
-                autobatcher=batcher,
-                pbar=self.pbar,
-                init_kwargs=self.init_kwargs or None,
-                **self.optimizer_kwargs,
-            )
-            if isinstance(batcher, InFlightAutoBatcher):
-                estimated_scaler = batcher.max_memory_scaler
-                self.last_max_memory_scaler = estimated_scaler
+            for bucket_local_indices in buckets:
+                bucket_orig_indices = [free_indices[i] for i in bucket_local_indices]
+                bucket_atoms = [atoms_list[i] for i in bucket_orig_indices]
+                state = self._atoms_list_to_state(bucket_atoms, include_constraints=True)
+                bucket_scaler_override = estimated_scaler if len(buckets) == 1 else None
+                batcher = self._make_optimize_autobatcher(
+                    len(bucket_atoms),
+                    scaler_override=bucket_scaler_override,
+                    total_atoms=state.n_atoms,
+                )
 
-            positions_np = final_state.positions.detach().cpu().numpy()
-            energies_np = final_state.energy.detach().cpu().numpy().reshape(-1)
-            forces_np = (
-                final_state.forces.detach().cpu().numpy()
-                if getattr(final_state, "forces", None) is not None
-                else None
-            )
+                final_state = ts.optimize(
+                    state,
+                    self.model,
+                    optimizer=self._resolve_ts_optimizer(),
+                    convergence_fn=generate_force_convergence_fn(self.fmax),
+                    max_steps=self.max_steps,
+                    steps_between_swaps=eff_swaps,
+                    autobatcher=batcher,
+                    pbar=self.pbar,
+                    init_kwargs=self.init_kwargs or None,
+                    **self.optimizer_kwargs,
+                )
+                if isinstance(batcher, InFlightAutoBatcher):
+                    self.last_max_memory_scaler = batcher.max_memory_scaler
+                    if len(buckets) == 1:
+                        estimated_scaler = batcher.max_memory_scaler
 
-            atom_offset = 0
-            for local_i, orig_i in enumerate(free_indices):
-                atoms = atoms_list[orig_i]
-                n_atoms = len(atoms)
-                atoms.set_positions(positions_np[atom_offset : atom_offset + n_atoms])
-                e_val = float(energies_np[local_i])
-                energies[orig_i] = e_val
-                if not self.del_traj:
-                    sp_kw: dict[str, Any] = {"energy": e_val}
-                    if forces_np is not None:
-                        sp_kw["forces"] = forces_np[atom_offset : atom_offset + n_atoms]
-                    atoms.calc = SinglePointCalculator(atoms, **sp_kw)
-                else:
-                    atoms.calc = None
-                atom_offset += n_atoms
+                positions_np = final_state.positions.detach().cpu().numpy()
+                energies_np = final_state.energy.detach().cpu().numpy().reshape(-1)
+                forces_np = (
+                    final_state.forces.detach().cpu().numpy()
+                    if getattr(final_state, "forces", None) is not None
+                    else None
+                )
+
+                atom_offset = 0
+                for local_i, orig_i in enumerate(bucket_orig_indices):
+                    atoms = atoms_list[orig_i]
+                    n_atoms = len(atoms)
+                    atoms.set_positions(positions_np[atom_offset : atom_offset + n_atoms])
+                    e_val = float(energies_np[local_i])
+                    energies[orig_i] = e_val
+                    if not self.del_traj:
+                        sp_kw: dict[str, Any] = {"energy": e_val}
+                        if forces_np is not None:
+                            sp_kw["forces"] = forces_np[atom_offset : atom_offset + n_atoms]
+                        atoms.calc = SinglePointCalculator(atoms, **sp_kw)
+                    else:
+                        atoms.calc = None
+                    atom_offset += n_atoms
 
             self._clear_cuda_cache()
 
@@ -969,10 +1047,14 @@ class TorchSimEvaluator(UniversalEvaluator):
 
         eff_swaps = max(1, min(self.neb_steps_between_swaps, self.max_steps))
 
+        total_band_atoms = sum(len(a) for a in is_list) * n_per_band
+
         if self.interpolation_method == "linear":
             initial_state = self._atoms_list_to_state(is_list, include_constraints=True)
             final_state = self._atoms_list_to_state(fs_list, include_constraints=True)
-            batcher = self._make_optimize_autobatcher(n_bands)
+            batcher = self._make_optimize_autobatcher(
+                n_bands, total_atoms=total_band_atoms
+            )
             final_bands = run_neb(
                 initial_state,
                 final_state,
@@ -1010,7 +1092,9 @@ class TorchSimEvaluator(UniversalEvaluator):
             neb_model = _NEBModel(
                 self.model, spring_constant=self.k, climb=self.climb
             )
-            batcher = self._make_optimize_autobatcher(n_bands, model=neb_model)
+            batcher = self._make_optimize_autobatcher(
+                n_bands, model=neb_model, total_atoms=total_band_atoms
+            )
             final_bands = ts.optimize(
                 bands,
                 neb_model,
