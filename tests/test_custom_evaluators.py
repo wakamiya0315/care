@@ -1,0 +1,533 @@
+"""Unit tests for ASEEvaluator and TorchSimEvaluator (fast, CPU-only, deterministic)."""
+
+from copy import deepcopy
+import warnings
+
+from ase import Atoms
+from ase.build import fcc111
+from ase.calculators.calculator import Calculator, all_changes
+from ase.constraints import FixAtoms
+import numpy as np
+import pytest
+import torch
+import torch_sim as ts
+from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
+from torch_sim.models.interface import ModelInterface
+from torch_sim.optimizers import Optimizer
+
+from care import ReactionNetwork, Surface
+from care.crn.intermediate import AdsorbedSpecies, GasSpecies, SurfaceSite
+from care.crn.templates.dissociation import BondBreaking
+from care.evaluators import (
+    ASEEvaluator,
+    TorchSimEvaluator,
+    UniversalEvaluator,
+    get_available_evaluators,
+    load_evaluator,
+)
+
+
+# ---------------------------------------------------------------------------
+# Matching analytical potential for both ASE and TorchSim (exact E & F match)
+# ---------------------------------------------------------------------------
+
+
+def _pair_energy_forces_torch(
+    positions: torch.Tensor,
+    cell: torch.Tensor,
+    pbc: torch.Tensor,
+    system_idx: torch.Tensor,
+    n_systems: int,
+    k_spring: float = 1.5,
+    r0: float = 1.5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Smooth bounded pairwise potential per system with minimum-image PBC."""
+    energies = torch.zeros(n_systems, device=positions.device, dtype=positions.dtype)
+    forces = torch.zeros_like(positions)
+
+    for s in range(n_systems):
+        mask = system_idx == s
+        pos = positions[mask]
+        n = pos.shape[0]
+        if n < 2:
+            continue
+        diff = pos[:, None, :] - pos[None, :, :]  # (n, n, 3)
+        cell_row = cell[s]  # (3, 3) row vectors
+        pbc_s = pbc[s]
+        if pbc_s.any() and torch.abs(torch.linalg.det(cell_row)) > 1e-8:
+            inv_cell = torch.linalg.inv(cell_row)
+            frac = diff @ inv_cell
+            frac = frac - torch.round(frac) * pbc_s.to(diff.dtype)
+            diff = frac @ cell_row
+        dist = torch.linalg.norm(diff, dim=-1)
+        upper = torch.triu(torch.ones((n, n), dtype=torch.bool, device=positions.device), diagonal=1)
+        # Smooth short-range interaction with cosine cutoff at r_cut = 3.5 A
+        r_cut = 3.5
+        d_pair = dist[upper]
+        in_cut = d_pair < r_cut
+        if not in_cut.any():
+            continue
+        r = d_pair[in_cut].clamp(min=0.2)
+        u = 0.5 * k_spring * (r - r0) ** 2
+        w = 0.5 * (1.0 + torch.cos(torch.pi * r / r_cut))
+        du_dr = k_spring * (r - r0)
+        dw_dr = -0.5 * (torch.pi / r_cut) * torch.sin(torch.pi * r / r_cut)
+        e_pair = u * w
+        de_dr = du_dr * w + u * dw_dr
+
+        energies[s] = e_pair.sum()
+
+        ii, jj = torch.where(upper)
+        ii = ii[in_cut]
+        jj = jj[in_cut]
+        vec = diff[ii, jj] / r[:, None]  # unit vector from j to i
+        f_ij = -de_dr[:, None] * vec  # force on i due to j
+        f_sys = torch.zeros_like(pos)
+        f_sys.index_add_(0, ii, f_ij)
+        f_sys.index_add_(0, jj, -f_ij)
+        forces[mask] = f_sys
+
+    return energies, forces
+
+
+class AnalyticalASECalculator(Calculator):
+    implemented_properties = ["energy", "forces"]
+
+    def __init__(self, k_spring: float = 1.5, r0: float = 1.5, **kwargs):
+        super().__init__(**kwargs)
+        self.k_spring = k_spring
+        self.r0 = r0
+
+    def calculate(self, atoms=None, properties=("energy", "forces"), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        pos = torch.tensor(atoms.get_positions(), dtype=torch.float64)
+        cell = torch.tensor(atoms.cell.array[None, :, :], dtype=torch.float64)
+        pbc = torch.tensor(np.asarray(atoms.pbc, dtype=bool)[None, :], dtype=torch.bool)
+        sys_idx = torch.zeros(len(atoms), dtype=torch.long)
+        e, f = _pair_energy_forces_torch(pos, cell, pbc, sys_idx, 1, self.k_spring, self.r0)
+        self.results["energy"] = float(e[0].item())
+        self.results["forces"] = f.numpy()
+
+
+class AnalyticalTorchSimModel(ModelInterface):
+    def __init__(
+        self,
+        k_spring: float = 1.5,
+        r0: float = 1.5,
+        device: str = "cpu",
+        dtype: torch.dtype = torch.float64,
+    ):
+        super().__init__()
+        self._device = torch.device(device)
+        self._dtype = dtype
+        self._compute_forces = True
+        self._compute_stress = False
+        self._memory_scales_with = "n_atoms"
+        self.cutoff = 3.5
+        self.k_spring = k_spring
+        self.r0 = r0
+
+    def forward(self, state: ts.SimState, **kwargs) -> dict[str, torch.Tensor]:
+        n_systems = int(state.n_systems)
+        e, f = _pair_energy_forces_torch(
+            state.positions,
+            state.row_vector_cell,
+            state.pbc,
+            state.system_idx,
+            n_systems,
+            self.k_spring,
+            self.r0,
+        )
+        return {"energy": e, "forces": f}
+
+
+def _make_test_slab() -> Surface:
+    slab = fcc111("Cu", size=(2, 2, 2), vacuum=8.0)
+    slab.set_pbc([True, True, True])
+    slab.set_constraint(FixAtoms(indices=[0, 1, 2, 3]))
+    return Surface(ase_atoms_slab=slab, facet="111")
+
+
+def _make_dimers() -> list[Atoms]:
+    a1 = Atoms("H2", positions=[[10.0, 10.0, 10.0], [10.0, 10.0, 11.1]], cell=[20, 20, 20], pbc=True)
+    a2 = Atoms("CO", positions=[[10.0, 10.0, 10.0], [10.0, 10.0, 11.9]], cell=[20, 20, 20], pbc=True)
+    a3 = Atoms(
+        "H2O",
+        positions=[[10.0, 10.0, 10.0], [10.0, 10.8, 10.6], [10.0, 9.2, 10.6]],
+        cell=[20, 20, 20],
+        pbc=True,
+    )
+    return [a1, a2, a3]
+
+
+def _make_neb_reaction(surface: Surface) -> BondBreaking:
+    """Create a synthetic BondBreaking reaction with explicit IS and FS slab+OH -> slab+O+H."""
+    oh_ads = AdsorbedSpecies.from_smiles("[OH]", phase="ads")
+    o_ads = AdsorbedSpecies.from_smiles("[O]", phase="ads")
+    h_ads = AdsorbedSpecies.from_smiles("[H]", phase="ads")
+    site = SurfaceSite()
+    for sp in (oh_ads, o_ads, h_ads):
+        sp.catalyst = surface
+
+    base = surface.slab.copy()
+    z_top = float(base.positions[:, 2].max())
+    center_xy = base.positions[-1, :2].copy()
+
+    is_atoms = base.copy()
+    is_atoms += Atoms(
+        "OH",
+        positions=[
+            [center_xy[0], center_xy[1], z_top + 1.5],
+            [center_xy[0] + 1.0, center_xy[1], z_top + 1.9],
+        ],
+    )
+    is_atoms.set_array("atom_tags", np.array([0] * len(base) + [1, 1], dtype=int))
+    is_atoms.set_constraint(FixAtoms(indices=[0, 1, 2, 3]))
+
+    fs_atoms = base.copy()
+    fs_atoms += Atoms(
+        "OH",
+        positions=[
+            [center_xy[0], center_xy[1], z_top + 1.5],
+            [center_xy[0] + 2.4, center_xy[1] + 0.4, z_top + 1.5],
+        ],
+    )
+    fs_atoms.set_array("atom_tags", np.array([0] * len(base) + [1, 1], dtype=int))
+    fs_atoms.set_constraint(FixAtoms(indices=[0, 1, 2, 3]))
+
+    oh_ads.ads_configs = {"0": {"ase": is_atoms.copy(), "mu": 0.0, "connectivity": True}}
+    o_ads.ads_configs = {"0": {"ase": base.copy(), "mu": 0.0, "connectivity": True}}
+    h_ads.ads_configs = {"0": {"ase": base.copy(), "mu": 0.0, "connectivity": True}}
+
+    rxn = BondBreaking(components=([oh_ads, site], [o_ads, h_ads]), r_type="H-O")
+    rxn.catalyst = surface
+    rxn.is_atoms = is_atoms
+    rxn.fs_atoms = fs_atoms
+    return rxn
+
+
+# ---------------------------------------------------------------------------
+# Registration & load_evaluator tests
+# ---------------------------------------------------------------------------
+
+
+def test_evaluators_registered_and_loadable():
+    avail = get_available_evaluators(installed_only=True)
+    assert "ase" in avail
+    assert "torchsim" in avail
+
+    calc = AnalyticalASECalculator()
+    ase_ev = load_evaluator(calc, max_steps=5)
+    assert isinstance(ase_ev, ASEEvaluator)
+    assert load_evaluator(ase_ev) is ase_ev
+
+    ase_ev_by_name = load_evaluator("ase", calculator=calc, max_steps=5)
+    assert isinstance(ase_ev_by_name, ASEEvaluator)
+
+    ts_model = AnalyticalTorchSimModel()
+    ts_ev = load_evaluator(ts_model, optimizer="fire", autobatch=True, max_steps=5)
+    assert isinstance(ts_ev, TorchSimEvaluator)
+    assert ts_ev.max_memory_padding == pytest.approx(0.7)
+    assert ts_ev.supports_batching is True
+
+    ts_ev_by_name = load_evaluator("torchsim", model=ts_model, optimizer="fire")
+    assert isinstance(ts_ev_by_name, TorchSimEvaluator)
+
+
+def test_ase_evaluator_factory_and_shared_defaults():
+    calc = AnalyticalASECalculator()
+    ev_shared = ASEEvaluator(calculator=calc)
+    assert ev_shared.allow_shared_calculator is True
+    assert ev_shared.get_calculator() is calc
+
+    created = []
+
+    def factory():
+        c = AnalyticalASECalculator()
+        created.append(c)
+        return c
+
+    ev_factory = ASEEvaluator(calculator=factory)
+    assert ev_factory.allow_shared_calculator is False
+    c2 = ev_factory.get_calculator()
+    assert c2 is not ev_factory.calc
+    assert len(created) == 2
+
+
+# ---------------------------------------------------------------------------
+# Single-point parity: ASEEvaluator vs TorchSimEvaluator (batched)
+# ---------------------------------------------------------------------------
+
+
+def test_single_point_batch_matches_ase():
+    ase_ev = ASEEvaluator(calculator=AnalyticalASECalculator())
+    ts_ev = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        optimizer="fire",
+        autobatch=True,
+        max_memory_scaler=4.0,  # forces multiple BinningAutoBatcher bins on CPU
+        max_memory_padding=0.7,
+    )
+
+    structures_ase = _make_dimers()
+    structures_ts = [a.copy() for a in structures_ase]
+
+    res_ase = ase_ev.eval_single_point(structures_ase)
+    res_ts = ts_ev.eval_single_point(structures_ts)
+
+    assert len(res_ase) == len(res_ts) == 3
+    for a_ref, a_ts, r_ref, r_ts in zip(structures_ase, structures_ts, res_ase, res_ts):
+        assert r_ts["energy"] == pytest.approx(r_ref["energy"], abs=1e-6)
+        np.testing.assert_allclose(r_ts["forces"], r_ref["forces"], atol=1e-6)
+        assert a_ts.get_potential_energy() == pytest.approx(a_ref.get_potential_energy(), abs=1e-6)
+        np.testing.assert_allclose(a_ts.get_forces(), a_ref.get_forces(), atol=1e-6)
+
+    # Single Atoms convenience call
+    single_a = _make_dimers()[0]
+    single_res = ts_ev.eval_single_point(single_a)
+    assert single_res["energy"] == pytest.approx(res_ase[0]["energy"], abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Relaxation & FixAtoms preservation: Atoms and Intermediates (batched)
+# ---------------------------------------------------------------------------
+
+
+def test_relax_atoms_and_fixatoms_constraints():
+    slab_ase = _make_test_slab().slab
+    slab_ase += Atoms("H", positions=[[slab_ase.positions[-1, 0], slab_ase.positions[-1, 1], slab_ase.positions[:, 2].max() + 2.1]])
+    slab_ase.set_constraint(FixAtoms(indices=[0, 1, 2, 3]))
+    slab_ts = slab_ase.copy()
+    init_fixed_pos = slab_ts.positions[:4].copy()
+
+    ase_ev = ASEEvaluator(calculator=AnalyticalASECalculator(), optimizer="FIRE", fmax=1e-3, max_steps=150)
+    ts_ev = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        optimizer="fire",
+        autobatch=True,
+        fmax=1e-3,
+        max_steps=150,
+    )
+
+    ase_ev(slab_ase)
+    ts_ev([slab_ts])
+
+    # Fixed bottom atoms must not move at all
+    np.testing.assert_allclose(slab_ts.positions[:4], init_fixed_pos, atol=1e-12)
+    # Relaxed energies must match closely
+    e_ase = ase_ev.eval_single_point(slab_ase)["energy"]
+    e_ts = ts_ev.eval_single_point(slab_ts)["energy"]
+    assert e_ts == pytest.approx(e_ase, abs=1e-4)
+
+
+def test_batched_intermediates_and_single_point_mode():
+    surface_ts = _make_test_slab()
+    gas_h2 = GasSpecies.from_smiles("[H][H]", phase="gas")
+    gas_co = GasSpecies.from_smiles("[C-]#[O+]", phase="gas")
+    ads_h = AdsorbedSpecies.from_smiles("[H]", phase="ads")
+    ads_h.catalyst = surface_ts
+    site = SurfaceSite()
+
+    ts_ev = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        optimizer="fire",
+        autobatch=True,
+        max_memory_scaler=12.0,
+        num_configs=2,
+        fmax=1e-2,
+        max_steps=40,
+    )
+    ts_ev([gas_h2, gas_co, ads_h, site])
+
+    assert surface_ts.energy is not None
+    assert gas_h2.E is not None
+    assert gas_co.E is not None
+    assert len(ads_h.ads_configs) >= 1
+    first_cfg = next(iter(ads_h.ads_configs.values()))
+    assert isinstance(first_cfg["mu"], float)
+    assert "atom_tags" in first_cfg["ase"].arrays
+
+    # Verify max_steps=0 runs static path without moving atoms
+    gas_sp = GasSpecies.from_smiles("[H][H]", phase="gas")
+    orig_pos = gas_sp.molecule.positions.copy()
+    ts_ev(gas_sp, max_steps=0)
+    assert gas_sp.E is not None
+    np.testing.assert_allclose(gas_sp.molecule.positions, orig_pos, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Batched NEB parity (linear & idpp) + optimizer fallback + autobatcher config
+# ---------------------------------------------------------------------------
+
+
+def test_batched_neb_linear_and_idpp():
+    surface_ase = _make_test_slab()
+    surface_ase.energy = 0.0
+    rxn_ase = _make_neb_reaction(surface_ase)
+
+    surface_ts = _make_test_slab()
+    surface_ts.energy = 0.0
+    rxn_ts_1 = _make_neb_reaction(surface_ts)
+    rxn_ts_2 = _make_neb_reaction(surface_ts)
+
+    ase_ev = ASEEvaluator(
+        calculator=AnalyticalASECalculator(),
+        optimizer="FIRE",
+        num_images=3,
+        climb=True,
+        k=0.1,
+        fmax=0.02,
+        max_steps=80,
+        interpolation_method="linear",
+        remove_rotation_and_translation=False,
+    )
+    ts_ev = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        optimizer="fire",
+        autobatch=True,
+        max_memory_scaler=60.0,  # forces InFlightAutoBatcher splitting across 2 bands on CPU
+        max_memory_padding=0.7,
+        num_images=3,
+        climb=True,
+        k=0.1,
+        fmax=0.02,
+        max_steps=80,
+        interpolation_method="linear",
+    )
+
+    init_fixed = rxn_ts_1.is_atoms.positions[:4].copy()
+    ase_ev(rxn_ase, reuse_states=True)
+    ts_ev([rxn_ts_1, rxn_ts_2], reuse_states=True)
+
+    for rxn in (rxn_ts_1, rxn_ts_2):
+        assert rxn.neb_images is not None
+        assert len(rxn.neb_images) == 5
+        assert len(rxn.neb_energies) == 5
+        assert rxn.e_ts is not None
+        # Fixed slab atoms stay frozen across every NEB image
+        for img in rxn.neb_images:
+            np.testing.assert_allclose(img.positions[:4], init_fixed, atol=1e-12)
+        # Endpoint energies match ASE exactly, and TS barrier matches closely
+        assert rxn.neb_energies[0] == pytest.approx(rxn_ase.neb_energies[0], abs=1e-5)
+        assert rxn.neb_energies[-1] == pytest.approx(rxn_ase.neb_energies[-1], abs=1e-5)
+        assert max(rxn.neb_energies) == pytest.approx(max(rxn_ase.neb_energies), abs=0.05)
+
+    # Identical input bands in the same batch produce identical barriers
+    np.testing.assert_allclose(rxn_ts_1.neb_energies, rxn_ts_2.neb_energies, atol=1e-6)
+
+    # Also verify IDPP interpolation + LBFGS -> FIRE NEB fallback
+    rxn_idpp = _make_neb_reaction(surface_ts)
+    ts_ev_lbfgs = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        optimizer="lbfgs",
+        autobatch=True,
+        num_images=3,
+        climb=True,
+        k=0.1,
+        fmax=0.05,
+        max_steps=40,
+        interpolation_method="idpp",
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ts_ev_lbfgs(rxn_idpp, reuse_states=True)
+    assert any("FIRE" in str(w.message) for w in caught)
+    assert rxn_idpp.neb_energies is not None and len(rxn_idpp.neb_energies) == 5
+
+
+def test_autobatcher_uses_max_memory_padding_07():
+    ts_ev = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        optimizer="fire",
+        autobatch=True,
+        max_memory_scaler=100.0,
+    )
+    assert ts_ev.max_memory_padding == pytest.approx(0.7)
+
+    static_batcher = ts_ev._make_static_autobatcher(n_systems=5)
+    assert isinstance(static_batcher, BinningAutoBatcher)
+    assert static_batcher.max_memory_padding == pytest.approx(0.7)
+
+    opt_batcher = ts_ev._make_optimize_autobatcher(n_groups=5)
+    assert isinstance(opt_batcher, InFlightAutoBatcher)
+    assert opt_batcher.max_memory_padding == pytest.approx(0.7)
+
+    # Single group skips autobatcher overhead
+    assert ts_ev._make_static_autobatcher(n_systems=1) is False
+    assert ts_ev._make_optimize_autobatcher(n_groups=1) is False
+
+    # Disabled autobatch always returns False
+    ts_ev_no_ab = TorchSimEvaluator(model=AnalyticalTorchSimModel(), autobatch=False)
+    assert ts_ev_no_ab._make_static_autobatcher(n_systems=5) is False
+    assert ts_ev_no_ab._make_optimize_autobatcher(n_groups=5) is False
+
+
+def test_reaction_network_direct_evaluation():
+    surface = _make_test_slab()
+    rxn = _make_neb_reaction(surface)
+    crn = ReactionNetwork(reactions=[rxn], surface=surface)
+    crn.add_catalyst(surface)
+    # Pre-populate ads_configs on the network's unified intermediate nodes
+    for inter in crn.intermediates.values():
+        if isinstance(inter, AdsorbedSpecies):
+            inter.ads_configs = {"0": {"ase": rxn.is_atoms.copy(), "mu": 0.0, "connectivity": True}}
+
+    ts_ev = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        optimizer="fire",
+        autobatch=True,
+        num_images=2,
+        max_steps=20,
+        fmax=0.05,
+    )
+    ts_ev(rxn, reuse_states=True)
+    assert rxn.neb_energies is not None
+    assert len(rxn.neb_energies) == 4
+
+
+def test_batched_split_state_generation_and_single_point_neb():
+    from pathlib import Path
+    from care.crn.utils.graph import is_adsorbate_fragmented
+
+    net_path = Path(__file__).parent / "files" / "c1o2_Ru0001_evaluated.json.gz"
+    crn = ReactionNetwork.load_from(str(net_path))
+    bb_rxns = [r for r in crn.reactions if isinstance(r, BondBreaking)][:2]
+    assert len(bb_rxns) == 2
+
+    # Ensure starting state is clean (no precomputed IS/FS)
+    for r in bb_rxns:
+        r.is_atoms = None
+        r.fs_atoms = None
+        r.neb_images = None
+        r.neb_energies = None
+
+    ts_ev = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        optimizer="fire",
+        autobatch=True,
+        num_images=2,
+        max_steps=3,
+        fmax=0.1,
+    )
+    # Test single-reaction get_states with TorchSimEvaluator (no ASE self.calc!)
+    bb_rxns[0].get_states(ts_ev)
+    assert bb_rxns[0].is_atoms is not None
+    assert bb_rxns[0].fs_atoms is not None
+    assert is_adsorbate_fragmented(bb_rxns[0].fs_graph)
+
+    # Reset and run batched split-state generation + batched NEB across both reactions
+    for r in bb_rxns:
+        r.is_atoms = None
+        r.fs_atoms = None
+    ts_ev(bb_rxns)
+    for r in bb_rxns:
+        assert r.is_atoms is not None and r.fs_atoms is not None
+        assert r.neb_images is not None and len(r.neb_images) == 4
+        assert r.neb_energies is not None and len(r.neb_energies) == 4
+        assert r.e_ts is not None
+
+    # Test max_steps=0 (single-point along interpolated NEB path)
+    ts_ev(bb_rxns, max_steps=0, reuse_states=True)
+    for r in bb_rxns:
+        assert len(r.neb_energies) == 4
+        assert all(isinstance(e, float) for e in r.neb_energies)

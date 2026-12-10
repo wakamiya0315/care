@@ -114,7 +114,12 @@ def main():
         with open(ARGS.output + "_intermediates.pkl", "rb") as f:
             intermediates = load(f)
     else:
-        if ml_evaluator.device == "cuda":
+        if getattr(ml_evaluator, "supports_batching", False):
+            print("Batched evaluator detected: Processing intermediates in batch.")
+            inter_list = list(crn.intermediates.values())
+            ml_evaluator(inter_list)
+            intermediates = {inter.code: inter for inter in inter_list}
+        elif ml_evaluator.device == "cuda":
             print("GPU detected: Processing intermediates sequentially.")
             intermediates = {}
             for inter in tqdm(crn.intermediates.values()):
@@ -152,7 +157,11 @@ def main():
     # =========================================================================
     print(f"\nEnergy estimation of the {crn.num_reactions} reactions...")
 
-    if ml_evaluator.device == "cuda":
+    if getattr(ml_evaluator, "supports_batching", False):
+        print("Batched evaluator detected: Processing reactions in batch.")
+        rxns = list(crn.reactions)
+        ml_evaluator(rxns)
+    elif ml_evaluator.device == "cuda":
         rxns = []
         print("GPU detected: Processing reactions sequentially.")
         for rxn in tqdm(crn.reactions):

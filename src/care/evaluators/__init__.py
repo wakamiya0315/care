@@ -1,17 +1,31 @@
 from abc import ABC
-from typing import Union
+from typing import Any, Union
 from copy import deepcopy, copy
 import warnings
 
 from ase import Atoms
+from ase.calculators.calculator import Calculator
+from ase.calculators.singlepoint import SinglePointCalculator
 from ase.mep import NEB
-from ase.optimize import BFGS, LBFGS
+from ase.optimize import BFGS, FIRE, LBFGS
 from torch.cuda import empty_cache
 
-from care import Intermediate, ElementaryReaction, Surface, silent_context
+from care import Intermediate, ElementaryReaction, ReactionNetwork, Surface, silent_context
 from care.crn.intermediate import SurfaceSite, GasSpecies, AdsorbedSpecies
 from care.adsorption import place_adsorbate
 from care.crn.utils.graph import atoms_to_graph
+
+
+def _resolve_ase_optimizer_class(optimizer: str):
+    key = str(optimizer).strip().upper()
+    if key == "BFGS":
+        return BFGS
+    if key == "LBFGS":
+        return LBFGS
+    if key == "FIRE":
+        return FIRE
+    return LBFGS
+
 
 class UniversalEvaluator(ABC):
     """
@@ -54,7 +68,7 @@ class UniversalEvaluator(ABC):
         self.max_steps = max_steps
         self.fmax = fmax
         self.optimizer = optimizer
-        self.optimizer_class = BFGS if optimizer == "BFGS" else LBFGS
+        self.optimizer_class = _resolve_ase_optimizer_class(optimizer)
         
         # TS-search settings
         self.num_images = num_images
@@ -73,17 +87,29 @@ class UniversalEvaluator(ABC):
         self.del_traj = del_traj
         self.logfile = logfile
         self.patience = patience * num_configs
+        self.supports_batching = False
 
-    def __call__(self, x: Union[Intermediate, ElementaryReaction, Atoms], **kwargs) -> None:
+    def __call__(
+        self,
+        x: Union[Intermediate, ElementaryReaction, Atoms, ReactionNetwork, list],
+        **kwargs,
+    ) -> None:
         self.eval(x, **kwargs)
 
-    def eval(self, x: Union[Intermediate, ElementaryReaction, Atoms, list], **kwargs) -> None:
+    def eval(
+        self,
+        x: Union[Intermediate, ElementaryReaction, Atoms, ReactionNetwork, list],
+        **kwargs,
+    ) -> None:
         original_attrs = {}
         for key, value in kwargs.items():
             if hasattr(self, key):
                 original_attrs[key] = getattr(self, key)
                 setattr(self, key, value)
-                
+        if "optimizer" in original_attrs:
+            original_attrs["optimizer_class"] = self.optimizer_class
+            self.optimizer_class = _resolve_ase_optimizer_class(self.optimizer)
+
         try:
             if isinstance(x, Intermediate):
                 self._eval_species(x, **kwargs)
@@ -91,14 +117,77 @@ class UniversalEvaluator(ABC):
                 self._eval_reaction(x, **kwargs)
             elif isinstance(x, Atoms):
                 self._eval_atoms(x, **kwargs)
-            elif isinstance(x, list):
-                if hasattr(self, "_eval_reaction_batch"):
-                    self._eval_reaction_batch(x, **kwargs)
+            elif isinstance(x, ReactionNetwork):
+                self.eval(list(x.intermediates.values()), **kwargs)
+                self.eval(list(x.reactions), **kwargs)
+            elif isinstance(x, (list, tuple)):
+                items = list(x)
+                if not items:
+                    return
+                if all(isinstance(item, ElementaryReaction) for item in items) and hasattr(
+                    self, "_eval_reaction_batch"
+                ):
+                    self._eval_reaction_batch(items, **kwargs)
+                elif all(isinstance(item, Intermediate) for item in items) and hasattr(
+                    self, "_eval_species_batch"
+                ):
+                    self._eval_species_batch(items, **kwargs)
+                elif all(isinstance(item, Atoms) for item in items) and hasattr(
+                    self, "_eval_atoms_batch"
+                ):
+                    self._eval_atoms_batch(items, **kwargs)
                 else:
-                    for item in x:
+                    for item in items:
                         self.eval(item, **kwargs)
             else:
-                raise TypeError("Input must be an Intermediate, ElementaryReaction, Atoms object, or a list.")
+                raise TypeError(
+                    "Input must be an Intermediate, ElementaryReaction, Atoms, "
+                    "ReactionNetwork, or a list/tuple thereof."
+                )
+        finally:
+            for key, value in original_attrs.items():
+                setattr(self, key, value)
+
+    def eval_single_point(
+        self, x: Union[Atoms, list[Atoms]], **kwargs
+    ) -> Union[dict[str, Any], list[dict[str, Any]]]:
+        """Evaluate single-point energy and forces without moving atomic positions."""
+        original_attrs = {}
+        for key, value in kwargs.items():
+            if hasattr(self, key):
+                original_attrs[key] = getattr(self, key)
+                setattr(self, key, value)
+        try:
+            if isinstance(x, Atoms):
+                atoms_list = [x]
+                single = True
+            elif isinstance(x, (list, tuple)):
+                atoms_list = list(x)
+                if not all(isinstance(item, Atoms) for item in atoms_list):
+                    raise TypeError("All elements passed to eval_single_point must be ASE Atoms.")
+                single = False
+            else:
+                raise TypeError(
+                    f"eval_single_point expects Atoms or list[Atoms], got {type(x).__name__}."
+                )
+
+            results: list[dict[str, Any]] = []
+            for atoms in atoms_list:
+                self._assign_calculator(atoms)
+                energy = float(atoms.get_potential_energy())
+                forces = atoms.get_forces().astype(float, copy=True)
+                entry: dict[str, Any] = {"energy": energy, "forces": forces}
+                sp_kwargs: dict[str, Any] = {"energy": energy, "forces": forces}
+                try:
+                    stress = atoms.get_stress(voigt=False)
+                    entry["stress"] = stress.astype(float, copy=True)
+                    if atoms.pbc.all():
+                        sp_kwargs["stress"] = atoms.get_stress(voigt=True)
+                except Exception:
+                    pass
+                atoms.calc = SinglePointCalculator(atoms, **sp_kwargs)
+                results.append(entry)
+            return results[0] if single else results
         finally:
             for key, value in original_attrs.items():
                 setattr(self, key, value)
@@ -106,8 +195,11 @@ class UniversalEvaluator(ABC):
     def _eval_atoms(self, atoms: Atoms, **kwargs) -> None:
         """Raw ASE Atoms structural relaxation (Model-Agnostic)."""
         self._assign_calculator(atoms)
-        opt = self.optimizer_class(atoms, logfile=self.logfile)
-        opt.run(fmax=self.fmax, steps=self.max_steps)
+        if self.max_steps > 0:
+            opt = self.optimizer_class(atoms, logfile=self.logfile)
+            opt.run(fmax=self.fmax, steps=self.max_steps)
+        else:
+            atoms.get_potential_energy()
         if self.del_traj:
             atoms.calc = None
 
@@ -115,8 +207,9 @@ class UniversalEvaluator(ABC):
         """Default: Relax gas molecule using the MLIP and store potential energy."""
         molec_eval = intermediate.molecule.copy()
         self._assign_calculator(molec_eval)
-        opt = self.optimizer_class(molec_eval, logfile=self.logfile)
-        opt.run(fmax=self.fmax, steps=self.max_steps)
+        if self.max_steps > 0:
+            opt = self.optimizer_class(molec_eval, logfile=self.logfile)
+            opt.run(fmax=self.fmax, steps=self.max_steps)
         intermediate.E = molec_eval.get_potential_energy()
         intermediate.molecule = molec_eval
         if self.del_traj:
@@ -126,8 +219,9 @@ class UniversalEvaluator(ABC):
         """Default: Relax bare slab if its energy is not yet computed."""
         if getattr(surface, "energy", None) is None:
             self._assign_calculator(surface.slab)
-            opt = self.optimizer_class(surface.slab, logfile=self.logfile)
-            opt.run(fmax=self.fmax, steps=self.max_steps)
+            if self.max_steps > 0:
+                opt = self.optimizer_class(surface.slab, logfile=self.logfile)
+                opt.run(fmax=self.fmax, steps=self.max_steps)
             surface.energy = surface.slab.get_potential_energy()
             if self.del_traj:
                 surface.slab.calc = None
@@ -140,7 +234,11 @@ class UniversalEvaluator(ABC):
 
     def _calc_ts_energy(self, energy_TS: float, reaction: ElementaryReaction) -> float:
         """Default: E_TS - E_slab."""
-        surface_energy = getattr(reaction.catalyst, "energy", 0.0) if reaction.catalyst else 0.0
+        surface_energy = (
+            reaction.catalyst.energy
+            if (reaction.catalyst is not None and getattr(reaction.catalyst, "energy", None) is not None)
+            else 0.0
+        )
         return energy_TS - surface_energy
 
     def _eval_species(self, intermediate: Intermediate, **kwargs) -> None:
@@ -169,8 +267,9 @@ class UniversalEvaluator(ABC):
                     break
                 attempts += 1
                 self._assign_calculator(adsorption)
-                opt = self.optimizer_class(adsorption, logfile=self.logfile)
-                opt.run(fmax=self.fmax, steps=self.max_steps)
+                if self.max_steps > 0:
+                    opt = self.optimizer_class(adsorption, logfile=self.logfile)
+                    opt.run(fmax=self.fmax, steps=self.max_steps)
                 
                 current_energy = adsorption.get_potential_energy()
                 last_attempt_energy = current_energy
@@ -209,19 +308,23 @@ class UniversalEvaluator(ABC):
             pass
 
     def _eval_reaction(self, reaction: ElementaryReaction, **kwargs) -> None:
+        reuse_states = bool(kwargs.get("reuse_states", False))
         for species in list(reaction.reactants) + list(reaction.products):
             if not isinstance(species, SurfaceSite) and getattr(species, 'E', None) is None:
                 self._eval_species(species, **kwargs)
 
         if reaction.requires_neb:
-            try:
-                reaction.get_states(self)
-            except Exception as e:
-                print(f"Error occurred while defining initial and final states for reaction {reaction.repr_hr}: {e}")
-                return
+            if isinstance(getattr(reaction, "catalyst", None), Surface):
+                self._ensure_surface_evaluated(reaction.catalyst)
+            if not (reuse_states and reaction.is_atoms is not None and reaction.fs_atoms is not None):
+                try:
+                    reaction.get_states(self)
+                except Exception as e:
+                    print(f"Error occurred while defining initial and final states for reaction {reaction.repr_hr}: {e}")
+                    return
 
             try:
-                images = [reaction.is_atoms] + [reaction.is_atoms.copy() for _ in range(self.num_images)] + [reaction.fs_atoms]
+                images = [reaction.is_atoms.copy()] + [reaction.is_atoms.copy() for _ in range(self.num_images)] + [reaction.fs_atoms.copy()]
                 neb = NEB(
                     images, 
                     k=self.k, 
@@ -237,8 +340,10 @@ class UniversalEvaluator(ABC):
                 for image in images[1:self.num_images + 1]:  # only internal images
                     self._assign_calculator(image)
 
-                optimizer = LBFGS(neb, logfile=None) if self.optimizer == "LBFGS" else BFGS(neb, logfile=None)
-                optimizer.run(fmax=0.05, steps=self.max_steps)
+                if self.max_steps > 0:
+                    opt_cls = _resolve_ase_optimizer_class(self.optimizer)
+                    optimizer = opt_cls(neb, logfile=None)
+                    optimizer.run(fmax=self.fmax, steps=self.max_steps)
 
                 final_NEB_frames = []
                 final_NEB_energies = []
@@ -275,6 +380,8 @@ class UniversalEvaluator(ABC):
                 except Exception:
                     atoms.calc = copy(self.calc)
 
+from care.evaluators.ase import ASEEvaluator, ASE_AVAILABLE
+from care.evaluators.torchsim import TorchSimEvaluator, TORCHSIM_AVAILABLE
 from care.evaluators.gamenet_uq import GameNetUQevaluator, GAMENETUQ_AVAILABLE
 from care.evaluators.fairchemv1 import FairChemV1evaluator, FAIRCHEMV1_AVAILABLE
 from care.evaluators.fairchemv2 import FairChemV2evaluator, FAIRCHEMV2_AVAILABLE
@@ -284,6 +391,8 @@ from care.evaluators.orb import ORBevaluator, ORB_AVAILABLE
 from care.evaluators.sevennet import SevenNetevaluator, SEVENNET_AVAILABLE
 
 eval_dict = {
+    "ase": (ASEEvaluator, ASE_AVAILABLE),
+    "torchsim": (TorchSimEvaluator, TORCHSIM_AVAILABLE),
     "gamenetuq": (GameNetUQevaluator, GAMENETUQ_AVAILABLE),
     "fairchemv1": (FairChemV1evaluator, FAIRCHEMV1_AVAILABLE),
     "fairchemv2": (FairChemV2evaluator, FAIRCHEMV2_AVAILABLE),
@@ -299,14 +408,45 @@ def get_available_evaluators(installed_only=False) -> list:
         return [key for key, (_, available) in eval_dict.items() if available]
     return list(eval_dict.keys())
 
-def load_evaluator(model: str, **kwargs) -> "UniversalEvaluator":
-    """Load the energy evaluator."""
-    if model not in eval_dict:
-        raise ValueError(f"Model '{model}' not recognized. Choose from {list(eval_dict.keys())}")
-    return eval_dict[model][0](**kwargs)
+def load_evaluator(*args, **kwargs) -> "UniversalEvaluator":
+    """Load or adapt an energy evaluator.
+
+    Accepts a registered evaluator name (``str``), an existing
+    :class:`UniversalEvaluator` instance, an ASE :class:`Calculator`, or a
+    TorchSim :class:`ModelInterface` as the first positional argument (or via
+    the ``model`` keyword when no positional argument is supplied).
+    """
+    if len(args) > 1:
+        raise TypeError(f"load_evaluator takes at most 1 positional argument ({len(args)} given)")
+    if len(args) == 1:
+        target = args[0]
+    elif "model" in kwargs:
+        target = kwargs.pop("model")
+    else:
+        raise TypeError("load_evaluator() missing required evaluator/model argument.")
+
+    if isinstance(target, UniversalEvaluator):
+        return target
+    if isinstance(target, Calculator):
+        return ASEEvaluator(calculator=target, **kwargs)
+    if TORCHSIM_AVAILABLE:
+        from torch_sim.models.interface import ModelInterface
+
+        if isinstance(target, ModelInterface):
+            return TorchSimEvaluator(model=target, **kwargs)
+    if isinstance(target, str):
+        if target not in eval_dict:
+            raise ValueError(f"Model '{target}' not recognized. Choose from {list(eval_dict.keys())}")
+        return eval_dict[target][0](**kwargs)
+    raise TypeError(
+        f"Unsupported evaluator specification of type {type(target).__name__}. "
+        "Provide a registered model name, UniversalEvaluator, ASE Calculator, or TorchSim ModelInterface."
+    )
 
 __all__ = [
     "UniversalEvaluator",
+    "ASEEvaluator",
+    "TorchSimEvaluator",
     "load_evaluator",
     "get_available_evaluators",
 ]

@@ -18,6 +18,35 @@ Important notes:
 | UPET | MLIP | DFT total energy |eV| ✅ | Structural relaxation | `pip install care-crn[upet]` |
 | Orb | MLIP | DFT total energy |eV| ✅ | Structural relaxation | `pip install care-crn[orb]` |
 | SevenNet | MLIP | DFT total energy |eV| ✅ | Structural relaxation| `pip install care-crn[sevenn]` |
+| Generic ASE (`ASEEvaluator`) | Any ASE Calculator | Calculator energy | eV | ✅ | Wraps arbitrary ASE Calculator | Included |
+| TorchSim (`TorchSimEvaluator`) | Any TorchSim `ModelInterface` | Model energy | eV | ✅ | Batched static / relaxation / NEB with AutoBatcher (`max_memory_padding=0.7`) | Included (`torch-sim-atomistic>=0.7.0`) |
+
+## Custom Evaluators
+
+### Generic ASE Calculator (`ASEEvaluator`)
+
+```python
+from sevenn.calculator import SevenNetCalculator
+from care.evaluators import ASEEvaluator
+
+calc = SevenNetCalculator(model="7net-mf-ompa", modal="mpa", device="cuda")
+evaluator = ASEEvaluator(calculator=calc)
+```
+
+### Batched TorchSim Evaluator (`TorchSimEvaluator`)
+
+```python
+from sevenn.torchsim import SevenNetModel
+from care.evaluators import TorchSimEvaluator
+
+torchsim_model = SevenNetModel(model="7net-omni", modal="matpes_pbe", enable_flash=True)
+evaluator = TorchSimEvaluator(
+    model=torchsim_model,
+    optimizer="fire",
+    autobatch=True,
+    max_memory_padding=0.7,
+)
+```
 
 **Python compatibility:** FairChem v1 currently supports Python 3.12 only. Its
 optional dependency is skipped on Python 3.13; use a Python 3.12 environment to

@@ -559,25 +559,21 @@ def _build_fragment_nx(stoic: dict, fragment_species_list: list) -> nx.Graph:
     raise ValueError(f"Fragment stoichiometry not supported: {[c.code for c in competitors]}")
 
 
-def _generate_split_state(
-    joined_species: AdsorbedSpecies, 
-    target_nx_signature: tuple, 
-    bond: tuple, 
+def _prepare_split_context(
+    joined_species: AdsorbedSpecies,
+    target_nx_signature: tuple,
+    bond: tuple,
     evaluator,
-    repr_hr: str
-):
-    """
-    Core engine to split a joined adsorbate into two fragments.
-    Returns the optimized separated Atoms object and its corresponding Graph.
-    """
+) -> dict:
+    """Identify the breaking bond and prepare initial displaced geometry for splitting."""
     if not joined_species.ads_configs:
         raise ValueError(f"No adsorbed configurations found for {joined_species.code}.")
-    
+
     idx = min(joined_species.ads_configs, key=lambda x: joined_species.ads_configs[x]['mu'])
     joined_atoms = joined_species.ads_configs[idx]["ase"]
     atom_tags_array = joined_atoms.get_array("atom_tags")
     joined_graph = atoms_to_graph(joined_atoms, atom_tags_array, surface_order=-1, filter=True)
-    
+
     n_nodes = len(joined_graph)
     adsorbate_node_ids = [i for i in range(n_nodes) if atom_tags_array[i] == 1]
     slab_node_ids = [i for i in range(n_nodes) if atom_tags_array[i] == 0]
@@ -600,7 +596,7 @@ def _generate_split_state(
             if connectivity_signature(adsorbate) == target_nx_signature:
                 u, v = potential_u, potential_v
                 break
-                
+
     if u is None or v is None:
         raise RuntimeError(f"Could not identify the bond {bond} to break.")
 
@@ -619,7 +615,7 @@ def _generate_split_state(
                     node_indices_C.add(nbr)
                     new_queue_C.append(nbr)
         queue_B, queue_C = new_queue_B, new_queue_C
-        
+
     node_indices_B = list(node_indices_B)
     node_indices_C = list(node_indices_C)
 
@@ -632,35 +628,67 @@ def _generate_split_state(
     split_atoms = deepcopy(joined_atoms)
     min_z = min(joined_atoms.positions[atoms_to_move, 2])
     split_atoms.positions[atoms_to_move] += [0, 0, 2.0 + z_max - min_z]
-    
+
     vector = joined_atoms.positions[u] - joined_atoms.positions[v] if atoms_to_move == node_indices_B else joined_atoms.positions[v] - joined_atoms.positions[u]
     vector[2] = 0.0
-    
+
     if abs(joined_atoms.positions[v][0] - joined_atoms.positions[u][0]) < 1.0 and abs(joined_atoms.positions[v][1] - joined_atoms.positions[u][1]) < 1.0:
         delta = CORDERO[joined_atoms[u].symbol] + CORDERO[joined_atoms[v].symbol] + getattr(evaluator, "tol", 0.0)
         vector[0] += delta
         vector[1] += delta
-        
+
     direction = vector / np.linalg.norm(vector)
+    return {
+        "split_atoms": split_atoms,
+        "atoms_to_move": atoms_to_move,
+        "direction": direction,
+        "atom_tags_array": atom_tags_array,
+    }
+
+
+def _generate_split_state(
+    joined_species: AdsorbedSpecies, 
+    target_nx_signature: tuple, 
+    bond: tuple, 
+    evaluator,
+    repr_hr: str
+):
+    """
+    Core engine to split a joined adsorbate into two fragments.
+    Returns the optimized separated Atoms object and its corresponding Graph.
+    """
+    ctx = _prepare_split_context(
+        joined_species=joined_species,
+        target_nx_signature=target_nx_signature,
+        bond=bond,
+        evaluator=evaluator,
+    )
+    split_atoms = ctx["split_atoms"]
+    atoms_to_move = ctx["atoms_to_move"]
+    direction = ctx["direction"]
+    atom_tags_array = ctx["atom_tags_array"]
     increment = 0
-    
+
     opt_class = getattr(evaluator, 'optimizer_class', BFGS)
     while True:
         if increment >= 3.0:
             print(f"{repr_hr}: Maximum increment reached ({increment}); displacement vector: {direction}")
             return None, None
-            
+
         split_atoms.positions[atoms_to_move] += (getattr(evaluator, "dx", 1.5) + increment) * direction
         split_atoms.wrap()
-        
-        evaluator._assign_calculator(split_atoms)
-        opt = opt_class(split_atoms, logfile=getattr(evaluator, 'logfile', None))
-        opt.run(fmax=getattr(evaluator, 'fmax', 0.05), steps=getattr(evaluator, 'max_steps', 100))
+
+        if hasattr(evaluator, "_eval_atoms"):
+            evaluator._eval_atoms(split_atoms)
+        else:
+            evaluator._assign_calculator(split_atoms)
+            opt = opt_class(split_atoms, logfile=getattr(evaluator, 'logfile', None))
+            opt.run(fmax=getattr(evaluator, 'fmax', 0.05), steps=getattr(evaluator, 'max_steps', 100))
         empty_cache()
-        
+
         split_graph = atoms_to_graph(split_atoms, atom_tags_array, surface_order=-1, filter=False)
         if is_adsorbate_fragmented(split_graph):
             split_atoms.calc = None
             return split_atoms, split_graph
-            
+
         increment += 0.5

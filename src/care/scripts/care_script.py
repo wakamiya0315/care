@@ -155,30 +155,40 @@ def main():
         print("Intermediates energy calculator: ", ml_evaluator)
         del config["evaluator"]["model"]
 
-        cluster = LocalCluster(n_workers=ARGS.num_cpu, 
-                           threads_per_worker=1, 
-                           ip='127.0.0.1', 
-                           scheduler_port=0, 
-                           dashboard_address=":0")
-        client = Client(address=cluster)
-        print(f"Dask dashboard available at: {cluster.dashboard_link}")
-        if os.path.exists(ARGS.output + "_intermediates.pkl"):
-            with open(ARGS.output + "_intermediates.pkl", "rb") as f:
-                print("Loading intermediates from disk...")
-                intermediates = load(f)
-        else:
-            tasks = [load_x(intermediate)
-                for intermediate in crn.intermediates.values()
-            ]
-            dmodel = dask.delayed(ml_evaluator)
-            predictions = [predict(task, dmodel)
-                for task in tasks
-            ]
-            predictions = dask.compute(*predictions)
-            intermediates = {inter.code: inter for inter in predictions}
-            with open(ARGS.output+'_intermediates.pkl', "wb") as f:
+        if getattr(ml_evaluator, "supports_batching", False):
+            inter_list = list(crn.intermediates.values())
+            ml_evaluator(inter_list)
+            intermediates = {inter.code: inter for inter in inter_list}
+            with open(ARGS.output + '_intermediates.pkl', "wb") as f:
                 print("Saving intermediates to disk...")
                 dump(intermediates, f)
+            cluster = None
+            client = None
+        else:
+            cluster = LocalCluster(n_workers=ARGS.num_cpu, 
+                               threads_per_worker=1, 
+                               ip='127.0.0.1', 
+                               scheduler_port=0, 
+                               dashboard_address=":0")
+            client = Client(address=cluster)
+            print(f"Dask dashboard available at: {cluster.dashboard_link}")
+            if os.path.exists(ARGS.output + "_intermediates.pkl"):
+                with open(ARGS.output + "_intermediates.pkl", "rb") as f:
+                    print("Loading intermediates from disk...")
+                    intermediates = load(f)
+            else:
+                tasks = [load_x(intermediate)
+                    for intermediate in crn.intermediates.values()
+                ]
+                dmodel = dask.delayed(ml_evaluator)
+                predictions = [predict(task, dmodel)
+                    for task in tasks
+                ]
+                predictions = dask.compute(*predictions)
+                intermediates = {inter.code: inter for inter in predictions}
+                with open(ARGS.output+'_intermediates.pkl', "wb") as f:
+                    print("Saving intermediates to disk...")
+                    dump(intermediates, f)
         for rxn in crn.reactions:
             rxn.update_intermediates(intermediates)
         ti = time.time()
@@ -188,11 +198,12 @@ def main():
         num_reactions = crn.num_reactions
         print(f"\nEnergy estimation of {num_reactions} reactions...")
         print("Reaction properties calculator: ", ml_evaluator)
-        if ml_evaluator.device == "cuda" and ml_evaluator.supports_batching:
+        if getattr(ml_evaluator, "supports_batching", False):
             print(f"Evaluating in batches of {ARGS.batch_size_rxn}")
             batches = [crn.reactions[i:i + ARGS.batch_size_rxn] for i in range(0, num_reactions, ARGS.batch_size_rxn)]
             for batch in tqdm(batches):
                 ml_evaluator(batch)
+            reactions = sorted(crn.reactions)
         else:
             results  = []
             tasks = [load_x(reaction) for reaction in crn.reactions]
@@ -207,18 +218,20 @@ def main():
                 del batch_predictions, batch_results
                 gc.collect()
                 print(f"Finalized batch {i//ARGS.batch_size_rxn + 1}/{(len(tasks)-1)//ARGS.batch_size_rxn + 1}")
-        client.shutdown()
-        client.close()
-        cluster.close()
-        results = []
-        try:
-            with open(ARGS.output + '_reactions.pkl', 'rb') as f:
-                while True:
-                    results.append(load(f))
-        except EOFError:
-            pass
-        reactions = sorted(results)
-        tr = time()
+            results = []
+            try:
+                with open(ARGS.output + '_reactions.pkl', 'rb') as f:
+                    while True:
+                        results.append(load(f))
+            except EOFError:
+                pass
+            reactions = sorted(results)
+        if client is not None:
+            client.shutdown()
+            client.close()
+        if cluster is not None:
+            cluster.close()
+        tr = time.time()
         print(f"Total reaction evaluation time: {tr - ti:.2f} s")
 
         print(
