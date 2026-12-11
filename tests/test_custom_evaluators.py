@@ -2082,3 +2082,49 @@ def test_v7_bond_scan_fallback_and_irc_intermediate_restart():
     assert v_rs["is_verified"] is True
     assert v_rs["irc_restart_rescued"] is True
     assert res_rs[0]["ts_atoms"].positions[2, 0] == pytest.approx(5.0, abs=0.02)
+
+
+def test_stage_timings_recorded_and_nested():
+    """Stage timers accumulate nested wall times and can be switched off."""
+    surface = _make_test_slab()
+    surface.energy = 0.0
+    rxn = _make_neb_reaction(surface)
+    ev = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        autobatch=False,
+        num_images=3,
+        k=0.1,
+        fmax=0.05,
+        max_steps=20,
+    )
+    ev(rxn, reuse_states=True)
+    timings = ev.get_stage_timings()
+    assert "reactions" in timings
+    assert "reactions/ts_pipeline" in timings
+    assert "reactions/ts_pipeline/neb" in timings
+    top = timings["reactions"]
+    assert top["calls"] == 1 and top["seconds"] > 0.0
+    # Direct children never exceed their parent; self time is the remainder.
+    child_sum = sum(
+        v["seconds"]
+        for k, v in timings.items()
+        if k.startswith("reactions/") and "/" not in k[len("reactions/") :]
+    )
+    assert child_sum <= top["seconds"] + 1e-6
+    assert top["self_seconds"] == pytest.approx(top["seconds"] - child_sum, abs=1e-9)
+    assert timings["reactions/ts_pipeline/neb"]["items"] == 1
+
+    ev.reset_stage_timings()
+    assert ev.get_stage_timings() == {}
+
+    ev_off = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        autobatch=False,
+        num_images=3,
+        k=0.1,
+        fmax=0.05,
+        max_steps=5,
+        record_stage_timings=False,
+    )
+    ev_off(_make_neb_reaction(surface), reuse_states=True)
+    assert ev_off.get_stage_timings() == {}

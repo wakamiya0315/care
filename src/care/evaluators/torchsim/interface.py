@@ -8,7 +8,9 @@ standard AutoBatchers (``BinningAutoBatcher`` / ``InFlightAutoBatcher``).
 
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from copy import deepcopy
+import functools
 import hashlib
 import json
 import math
@@ -278,6 +280,26 @@ def _tensor_stress_to_voigt(stress_3x3: np.ndarray) -> np.ndarray:
     )
 
 
+def _timed_stage(name: str):
+    """Decorate an evaluator method so its wall time is accumulated under ``name``.
+
+    The stage name is nested under the currently open stages (e.g. a relaxation
+    called from the bond-scan fallback is recorded as ``.../bond_scan/relax``).
+    If the first positional argument is a list, its length is added to ``items``.
+    """
+
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(self, *args, **kwargs):
+            n_items = len(args[0]) if args and isinstance(args[0], list) else 0
+            with self._stage(name, n_items=n_items):
+                return fn(self, *args, **kwargs)
+
+        return wrapper
+
+    return deco
+
+
 class TorchSimEvaluator(UniversalEvaluator):
     """Batched CARE evaluator powered by TorchSim.
 
@@ -382,6 +404,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         adsorbate_domain: Optional[Sequence[str]] = None,
         surface_domain: Optional[Sequence[str]] = None,
         pbar: bool = False,
+        record_stage_timings: bool = True,
         init_kwargs: Optional[dict[str, Any]] = None,
         optimizer_kwargs: Optional[dict[str, Any]] = None,
         neb_init_kwargs: Optional[dict[str, Any]] = None,
@@ -596,8 +619,62 @@ class TorchSimEvaluator(UniversalEvaluator):
         self._autobatcher_scaler_cache: dict[tuple, tuple[float, bool]] = {}
         self._disk_cache_fingerprint: Optional[str] = None
         self._last_split_meta: dict[int, dict[str, Any]] = {}
+        # Per-stage wall-clock accounting (seconds). Keys are "/"-joined nested
+        # stage names; values hold accumulated seconds, call counts and item counts.
+        # The device is synchronized at stage boundaries so asynchronous GPU work
+        # is charged to the stage that launched it.
+        self.record_stage_timings = bool(record_stage_timings)
+        self.stage_timings: dict[str, dict[str, float]] = {}
+        self._stage_stack: list[str] = []
         if self._disk_cache_enabled():
             self._load_disk_scaler_cache()
+
+    def _sync_device(self) -> None:
+        if self._torch_device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(self._torch_device)
+
+    @contextlib.contextmanager
+    def _stage(self, name: str, n_items: int = 0):
+        """Accumulate the wall time of the enclosed block under a nested stage name."""
+        if not self.record_stage_timings:
+            yield
+            return
+        self._stage_stack.append(name)
+        key = "/".join(self._stage_stack)
+        self._sync_device()
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            self._sync_device()
+            rec = self.stage_timings.setdefault(
+                key, {"seconds": 0.0, "calls": 0, "items": 0}
+            )
+            rec["seconds"] += time.perf_counter() - t0
+            rec["calls"] += 1
+            rec["items"] += int(n_items)
+            self._stage_stack.pop()
+
+    def get_stage_timings(self) -> dict[str, dict[str, float]]:
+        """Return a copy of the accumulated stage timings, with exclusive (self) seconds.
+
+        ``self_seconds`` is the stage's time minus the time of its direct child
+        stages, i.e. work done in the stage itself (Python/CPU overhead, graph
+        checks, placement, model calls not wrapped in a child stage).
+        """
+        out = {k: dict(v) for k, v in self.stage_timings.items()}
+        for key, rec in out.items():
+            child_sum = sum(
+                v["seconds"]
+                for k, v in self.stage_timings.items()
+                if k.startswith(key + "/") and "/" not in k[len(key) + 1 :]
+            )
+            rec["self_seconds"] = rec["seconds"] - child_sum
+        return dict(sorted(out.items()))
+
+    def reset_stage_timings(self) -> None:
+        """Clear the accumulated stage timings."""
+        self.stage_timings.clear()
 
     def clear_autobatcher_cache(self, *, clear_disk: bool = False) -> None:
         """Clear cached AutoBatcher OOM-probe memory limits (and optionally disk entry)."""
@@ -1140,6 +1217,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         if self._torch_device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    @_timed_stage("static")
     def _run_static_batch(
         self,
         atoms_list: list[Atoms],
@@ -1256,6 +1334,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             for key, value in original_attrs.items():
                 setattr(self, key, value)
 
+    @_timed_stage("relax")
     def _run_relax_batch(
         self,
         atoms_list: list[Atoms],
@@ -1470,6 +1549,7 @@ class TorchSimEvaluator(UniversalEvaluator):
     def _eval_species(self, intermediate: Intermediate, **kwargs) -> None:
         self._eval_species_batch([intermediate], **kwargs)
 
+    @_timed_stage("species")
     def _eval_species_batch(
         self, intermediates: list[Intermediate], **kwargs
     ) -> None:
@@ -1681,6 +1761,7 @@ class TorchSimEvaluator(UniversalEvaluator):
 
         return None, None, False
 
+    @_timed_stage("prepare_endpoints")
     def _prepare_reaction_states_batch(
         self, reactions: list[ElementaryReaction], *, reuse_states: bool = False
     ) -> list[ElementaryReaction]:
@@ -1920,6 +2001,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             path_lens.append(plen)
         return n_images_per_band, path_lens
 
+    @_timed_stage("interpolate")
     def _build_neb_bands(
         self,
         is_list: list[Atoms],
@@ -2056,6 +2138,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         except Exception:
             return None
 
+    @_timed_stage("curvature")
     def _eval_mode_curvatures_batched(
         self,
         ts_atoms_list: list[Atoms],
@@ -2122,6 +2205,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             dr = frac @ cell
         return float(np.sqrt(np.mean(np.sum(dr * dr, axis=1))))
 
+    @_timed_stage("irc")
     def _verify_ts_irc_batched(
         self,
         ts_atoms_list: list[Atoms],
@@ -2393,6 +2477,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             "band_sys_scalers": band_sys_scalers,
         }
 
+    @_timed_stage("barrierless_dense")
     def _verify_barrierless_dense_batched(
         self,
         band_frames: list[list[Atoms]],
@@ -2511,6 +2596,7 @@ class TorchSimEvaluator(UniversalEvaluator):
 
         return out
 
+    @_timed_stage("vib_fd")
     def compute_vibrations_batched(
         self,
         atoms_list: Sequence[Atoms],
@@ -2536,6 +2622,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         sp_results = self._run_static_batch(displaced, attach_calculator=False)
         return hessian_from_fd_forces(atoms_list, sp_results, meta)
 
+    @_timed_stage("ts_pipeline")
     def _run_ts_pipeline_once(
         self,
         valid_rxns: list[ElementaryReaction],
@@ -2645,57 +2732,37 @@ class TorchSimEvaluator(UniversalEvaluator):
             stage1_climb = False if ts_method == "neb_dimer" else self.climb
             stage1_steps = eff_reg_steps if ts_method == "neb_dimer" else eff_neb_steps
 
-            neb_diag = run_fire2_neb(
-                bands,
-                self.model,
-                is_list,
-                n_images=n_images_per_band,
-                spring_constant=self.k,
-                climb=stage1_climb,
-                fmax=self.fmax,
-                max_steps=stage1_steps,
-                endpoint_energies=ep_energies,
-                cache_endpoints=self.cache_neb_endpoints,
-                max_model_scaler=model_scaler,
-                memory_scales_with=self.memory_scales_with,
-                cutoff=self.cutoff,
-                var_spring_range=self.var_spring_range,
-                barrierless_guard=self.barrierless_guard,
-                two_stage_regular_fmax=two_stage_reg if stage1_climb else None,
-                fixed_climber=fixed_climber if stage1_climb else False,
-                fire2_kwargs=fire2_kw,
-                return_diagnostics=True,
-            )
+            with self._stage("neb", n_items=n_bands):
+                neb_diag = run_fire2_neb(
+                    bands,
+                    self.model,
+                    is_list,
+                    n_images=n_images_per_band,
+                    spring_constant=self.k,
+                    climb=stage1_climb,
+                    fmax=self.fmax,
+                    max_steps=stage1_steps,
+                    endpoint_energies=ep_energies,
+                    cache_endpoints=self.cache_neb_endpoints,
+                    max_model_scaler=model_scaler,
+                    memory_scales_with=self.memory_scales_with,
+                    cutoff=self.cutoff,
+                    var_spring_range=self.var_spring_range,
+                    barrierless_guard=self.barrierless_guard,
+                    two_stage_regular_fmax=two_stage_reg if stage1_climb else None,
+                    fixed_climber=fixed_climber if stage1_climb else False,
+                    fire2_kwargs=fire2_kw,
+                    return_diagnostics=True,
+                )
 
             dimer_out: dict[int, dict[str, Any]] = {}
             if ts_method == "neb_dimer":
-                dimer_out = run_batched_improved_dimer(
-                    neb_diag,
-                    self.model,
-                    is_list,
-                    band_indices=list(range(n_bands)),
-                    max_steps=eff_dimer_steps,
-                    fmax=self.fmax,
-                    dR=self.dimer_dr,
-                    max_rot=self.dimer_max_rot,
-                    rot_f_tol=self.dimer_rot_f_tol,
-                    maxstep=self.dimer_maxstep,
-                    curvature_tol=self.curvature_tol,
-                    barrier_tol=self.barrier_tol,
-                    max_model_scaler=model_scaler,
-                )
-            elif ts_method == "hybrid":
-                unconv_bar = [
-                    b
-                    for b in range(n_bands)
-                    if (not neb_diag["converged"][b]) and neb_diag["has_barrier"][b]
-                ]
-                if unconv_bar:
+                with self._stage("dimer"):
                     dimer_out = run_batched_improved_dimer(
                         neb_diag,
                         self.model,
                         is_list,
-                        band_indices=unconv_bar,
+                        band_indices=list(range(n_bands)),
                         max_steps=eff_dimer_steps,
                         fmax=self.fmax,
                         dR=self.dimer_dr,
@@ -2706,6 +2773,29 @@ class TorchSimEvaluator(UniversalEvaluator):
                         barrier_tol=self.barrier_tol,
                         max_model_scaler=model_scaler,
                     )
+            elif ts_method == "hybrid":
+                unconv_bar = [
+                    b
+                    for b in range(n_bands)
+                    if (not neb_diag["converged"][b]) and neb_diag["has_barrier"][b]
+                ]
+                if unconv_bar:
+                    with self._stage("dimer"):
+                        dimer_out = run_batched_improved_dimer(
+                            neb_diag,
+                            self.model,
+                            is_list,
+                            band_indices=unconv_bar,
+                            max_steps=eff_dimer_steps,
+                            fmax=self.fmax,
+                            dR=self.dimer_dr,
+                            max_rot=self.dimer_max_rot,
+                            rot_f_tol=self.dimer_rot_f_tol,
+                            maxstep=self.dimer_maxstep,
+                            curvature_tol=self.curvature_tol,
+                            barrier_tol=self.barrier_tol,
+                            max_model_scaler=model_scaler,
+                        )
 
             # Unpack bands & combine Dimer results
             need_curv_idx: list[int] = []
@@ -3060,6 +3150,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             )
         return outputs
 
+    @_timed_stage("v2_kick")
     def _run_v2_kick_round_batched(
         self,
         results: list[dict[str, Any]],
@@ -3307,6 +3398,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                     if irc_new.get("irc_precise_rescued"):
                         val["irc_precise_rescued"] = True
 
+    @_timed_stage("vib_thermo")
     def _attach_vibrations_and_thermo_batched(
         self,
         results: list[dict[str, Any]],
@@ -3552,6 +3644,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             else:
                 val["vib_checked"] = bool(is_bl and (v_is is not None or v_fs is not None))
 
+    @_timed_stage("cineb_fallback")
     def _run_cineb_dimer_fallback_batched(
         self,
         results: list[dict[str, Any]],
@@ -3820,6 +3913,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                 "_irc_fs_atoms": irc_info.get("_irc_fs_atoms"),
             }
 
+    @_timed_stage("dimer_extend")
     def _extend_unconverged_ts_batched(
         self,
         results: list[dict[str, Any]],
@@ -3964,6 +4058,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                 val["irc_fs_rmsd_A"] = irc_new.get("irc_fs_rmsd_A")
                 val["irc_site_shifted"] = irc_new.get("irc_site_shifted")
 
+    @_timed_stage("bond_scan")
     def _run_bond_scan_fallback_batched(
         self,
         results: list[dict[str, Any]],
@@ -4254,6 +4349,7 @@ class TorchSimEvaluator(UniversalEvaluator):
 
         return out_cands
 
+    @_timed_stage("irc_restart")
     def _run_irc_intermediate_restart_batched(
         self,
         results: list[dict[str, Any]],
@@ -4332,6 +4428,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                 else:
                     rxn.fs_atoms = r_new["fs_atoms"].copy()
 
+    @_timed_stage("is_conformer_regen")
     def _run_is_conformer_regen_batched(
         self,
         results: list[dict[str, Any]],
@@ -4493,6 +4590,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             fs_sigs[orig_b] = job["fs_sig"]
             self._last_split_meta[id(rxn)]["ctx"] = job["ctx"]
 
+    @_timed_stage("reactions")
     def _eval_reaction_batch(
         self, reactions: list[ElementaryReaction], **kwargs
     ) -> None:
@@ -4648,40 +4746,41 @@ class TorchSimEvaluator(UniversalEvaluator):
 
         # 4.5 Adsorbate-wide same-element Hungarian fallback for reactions that failed
         # despite having a valid target FS connectivity graph (e.g. H-atom swap during relaxation)
-        if self.hungarian_matching and self.hungarian_wide_fallback:
-            wide_indices: list[int] = []
-            for b, res in enumerate(results):
-                val = res["ts_validation"]
-                if (
-                    (not val["is_verified"])
-                    and bool(val.get("fs_graph_valid", False))
-                    and frag_groups_list[b] is not None
-                ):
-                    _, wide_sav = match_identical_adsorbate_atoms(
-                        raw_is_list[b], raw_fs_list[b], fragment_groups=None
+        with self._stage("wide_hungarian"):
+            if self.hungarian_matching and self.hungarian_wide_fallback:
+                wide_indices: list[int] = []
+                for b, res in enumerate(results):
+                    val = res["ts_validation"]
+                    if (
+                        (not val["is_verified"])
+                        and bool(val.get("fs_graph_valid", False))
+                        and frag_groups_list[b] is not None
+                    ):
+                        _, wide_sav = match_identical_adsorbate_atoms(
+                            raw_is_list[b], raw_fs_list[b], fragment_groups=None
+                        )
+                        if wide_sav > 0.05:
+                            wide_indices.append(b)
+                if wide_indices:
+                    wide_results = self._run_ts_pipeline_once(
+                        [valid_rxns[b] for b in wide_indices],
+                        [raw_is_list[b] for b in wide_indices],
+                        [raw_fs_list[b] for b in wide_indices],
+                        [None for _ in wide_indices],
+                        [fs_graph_valid_list[b] for b in wide_indices],
+                        [is_sigs[b] for b in wide_indices],
+                        [fs_sigs[b] for b in wide_indices],
+                        regenerated=False,
+                        hungarian_mode="adsorbate_wide_fallback",
                     )
-                    if wide_sav > 0.05:
-                        wide_indices.append(b)
-            if wide_indices:
-                wide_results = self._run_ts_pipeline_once(
-                    [valid_rxns[b] for b in wide_indices],
-                    [raw_is_list[b] for b in wide_indices],
-                    [raw_fs_list[b] for b in wide_indices],
-                    [None for _ in wide_indices],
-                    [fs_graph_valid_list[b] for b in wide_indices],
-                    [is_sigs[b] for b in wide_indices],
-                    [fs_sigs[b] for b in wide_indices],
-                    regenerated=False,
-                    hungarian_mode="adsorbate_wide_fallback",
-                )
-                for orig_b, r_new in zip(wide_indices, wide_results):
-                    old_v = results[orig_b]["ts_validation"]
-                    new_v = r_new["ts_validation"]
-                    better = new_v["is_verified"] or (
-                        len(new_v["failure_reasons"]) < len(old_v["failure_reasons"])
-                    )
-                    if better:
-                        results[orig_b] = r_new
+                    for orig_b, r_new in zip(wide_indices, wide_results):
+                        old_v = results[orig_b]["ts_validation"]
+                        new_v = r_new["ts_validation"]
+                        better = new_v["is_verified"] or (
+                            len(new_v["failure_reasons"]) < len(old_v["failure_reasons"])
+                        )
+                        if better:
+                            results[orig_b] = r_new
 
         # 4.6 Extend IRC-connected, negative-curvature but force-unconverged TSs via L-BFGS Dimer
         # BEFORE CI-NEB fallback so already-aligned ridges skip redundant CI-NEB runs
@@ -4716,115 +4815,116 @@ class TorchSimEvaluator(UniversalEvaluator):
                 )
 
         # 5. One automatic multi-azimuth (+ surface-snapped) endpoint regeneration round
-        if self.regenerate_failed_endpoints and not reuse_states:
-            failed_indices = [
-                b
-                for b, res in enumerate(results)
-                if (not res["ts_validation"]["is_verified"])
-                and (id(valid_rxns[b]) in self._last_split_meta)
-            ]
-            if failed_indices:
-                all_cands: list[Atoms] = []
-                cand_slices: list[tuple[int, int]] = []
-                for b in failed_indices:
-                    meta = self._last_split_meta[id(valid_rxns[b])]
-                    cands = _generate_azimuthal_split_candidates(
-                        meta["ctx"],
-                        self.dx + 0.5,
-                        n_azimuths=self.regen_azimuths,
-                        azimuth_offset_deg=30.0,
-                    )
-                    if not results[b]["ts_validation"].get("fs_graph_valid", True):
-                        cands.extend(
-                            _generate_surface_snapped_split_candidates(
-                                meta["ctx"],
-                                self.dx + 1.0,
-                                n_azimuths=self.regen_azimuths,
-                                azimuth_offset_deg=15.0,
+        with self._stage("regen_endpoints"):
+            if self.regenerate_failed_endpoints and not reuse_states:
+                failed_indices = [
+                    b
+                    for b, res in enumerate(results)
+                    if (not res["ts_validation"]["is_verified"])
+                    and (id(valid_rxns[b]) in self._last_split_meta)
+                ]
+                if failed_indices:
+                    all_cands: list[Atoms] = []
+                    cand_slices: list[tuple[int, int]] = []
+                    for b in failed_indices:
+                        meta = self._last_split_meta[id(valid_rxns[b])]
+                        cands = _generate_azimuthal_split_candidates(
+                            meta["ctx"],
+                            self.dx + 0.5,
+                            n_azimuths=self.regen_azimuths,
+                            azimuth_offset_deg=30.0,
+                        )
+                        if not results[b]["ts_validation"].get("fs_graph_valid", True):
+                            cands.extend(
+                                _generate_surface_snapped_split_candidates(
+                                    meta["ctx"],
+                                    self.dx + 1.0,
+                                    n_azimuths=self.regen_azimuths,
+                                    azimuth_offset_deg=15.0,
+                                )
                             )
+                        c0 = len(all_cands)
+                        all_cands.extend(cands)
+                        cand_slices.append((c0, len(all_cands)))
+
+                    cand_energies, _ = self._run_relax_batch(all_cands)
+                    graph_jobs = []
+                    for b, (c0, c1) in zip(failed_indices, cand_slices):
+                        tags = self._last_split_meta[id(valid_rxns[b])]["ctx"]["atom_tags_array"]
+                        for idx_c in range(c0, c1):
+                            graph_jobs.append((all_cands[idx_c], tags))
+                    cand_graphs = self._atoms_to_graphs_parallel(graph_jobs, filter=False)
+
+                    regen_orig_idx: list[int] = []
+                    regen_rxns: list[ElementaryReaction] = []
+                    regen_is: list[Atoms] = []
+                    regen_fs: list[Atoms] = []
+                    regen_frags: list[Optional[list[list[int]]]] = []
+                    regen_fs_ok: list[bool] = []
+                    regen_is_sigs: list[Optional[tuple]] = []
+                    regen_fs_sigs: list[Optional[tuple]] = []
+                    regen_graphs: list[Any] = []
+                    regen_sides: list[str] = []
+
+                    for b, (c0, c1) in zip(failed_indices, cand_slices):
+                        rxn = valid_rxns[b]
+                        meta = self._last_split_meta[id(rxn)]
+                        target_side = meta["target_side"]
+                        prev_endpoint = raw_fs_list[b] if target_side == "fs" else raw_is_list[b]
+                        chosen_at, chosen_gr, gr_ok = self._select_best_split_candidate(
+                            meta["ctx"]["joined_atoms"],
+                            all_cands[c0:c1],
+                            cand_energies[c0:c1],
+                            cand_graphs[c0:c1],
+                            meta["target_nx_signature"],
+                            exclude_atoms=prev_endpoint,
                         )
-                    c0 = len(all_cands)
-                    all_cands.extend(cands)
-                    cand_slices.append((c0, len(all_cands)))
+                        if chosen_at is None or not gr_ok:
+                            continue
+                        regen_orig_idx.append(b)
+                        regen_rxns.append(rxn)
+                        if target_side == "fs":
+                            regen_is.append(raw_is_list[b])
+                            regen_fs.append(chosen_at)
+                        else:
+                            regen_is.append(chosen_at)
+                            regen_fs.append(raw_fs_list[b])
+                        regen_frags.append(frag_groups_list[b])
+                        regen_fs_ok.append(True)
+                        regen_is_sigs.append(is_sigs[b])
+                        regen_fs_sigs.append(fs_sigs[b])
+                        regen_graphs.append(chosen_gr)
+                        regen_sides.append(target_side)
 
-                cand_energies, _ = self._run_relax_batch(all_cands)
-                graph_jobs = []
-                for b, (c0, c1) in zip(failed_indices, cand_slices):
-                    tags = self._last_split_meta[id(valid_rxns[b])]["ctx"]["atom_tags_array"]
-                    for idx_c in range(c0, c1):
-                        graph_jobs.append((all_cands[idx_c], tags))
-                cand_graphs = self._atoms_to_graphs_parallel(graph_jobs, filter=False)
-
-                regen_orig_idx: list[int] = []
-                regen_rxns: list[ElementaryReaction] = []
-                regen_is: list[Atoms] = []
-                regen_fs: list[Atoms] = []
-                regen_frags: list[Optional[list[list[int]]]] = []
-                regen_fs_ok: list[bool] = []
-                regen_is_sigs: list[Optional[tuple]] = []
-                regen_fs_sigs: list[Optional[tuple]] = []
-                regen_graphs: list[Any] = []
-                regen_sides: list[str] = []
-
-                for b, (c0, c1) in zip(failed_indices, cand_slices):
-                    rxn = valid_rxns[b]
-                    meta = self._last_split_meta[id(rxn)]
-                    target_side = meta["target_side"]
-                    prev_endpoint = raw_fs_list[b] if target_side == "fs" else raw_is_list[b]
-                    chosen_at, chosen_gr, gr_ok = self._select_best_split_candidate(
-                        meta["ctx"]["joined_atoms"],
-                        all_cands[c0:c1],
-                        cand_energies[c0:c1],
-                        cand_graphs[c0:c1],
-                        meta["target_nx_signature"],
-                        exclude_atoms=prev_endpoint,
-                    )
-                    if chosen_at is None or not gr_ok:
-                        continue
-                    regen_orig_idx.append(b)
-                    regen_rxns.append(rxn)
-                    if target_side == "fs":
-                        regen_is.append(raw_is_list[b])
-                        regen_fs.append(chosen_at)
-                    else:
-                        regen_is.append(chosen_at)
-                        regen_fs.append(raw_fs_list[b])
-                    regen_frags.append(frag_groups_list[b])
-                    regen_fs_ok.append(True)
-                    regen_is_sigs.append(is_sigs[b])
-                    regen_fs_sigs.append(fs_sigs[b])
-                    regen_graphs.append(chosen_gr)
-                    regen_sides.append(target_side)
-
-                if regen_rxns:
-                    regen_results = self._run_ts_pipeline_once(
-                        regen_rxns,
-                        regen_is,
-                        regen_fs,
-                        regen_frags,
-                        regen_fs_ok,
-                        regen_is_sigs,
-                        regen_fs_sigs,
-                        regenerated=True,
-                        hungarian_mode="fragment_constrained",
-                    )
-                    for orig_b, r_new, gr_new, side in zip(
-                        regen_orig_idx, regen_results, regen_graphs, regen_sides
-                    ):
-                        old_v = results[orig_b]["ts_validation"]
-                        new_v = r_new["ts_validation"]
-                        better = new_v["is_verified"] or (
-                            len(new_v["failure_reasons"]) < len(old_v["failure_reasons"])
+                    if regen_rxns:
+                        regen_results = self._run_ts_pipeline_once(
+                            regen_rxns,
+                            regen_is,
+                            regen_fs,
+                            regen_frags,
+                            regen_fs_ok,
+                            regen_is_sigs,
+                            regen_fs_sigs,
+                            regenerated=True,
+                            hungarian_mode="fragment_constrained",
                         )
-                        if better:
-                            results[orig_b] = r_new
-                            rxn = valid_rxns[orig_b]
-                            if side == "fs":
-                                rxn.fs_atoms = r_new["fs_atoms"].copy()
-                                rxn.fs_graph = gr_new
-                            else:
-                                rxn.is_atoms = r_new["is_atoms"].copy()
-                                rxn.is_graph = gr_new
+                        for orig_b, r_new, gr_new, side in zip(
+                            regen_orig_idx, regen_results, regen_graphs, regen_sides
+                        ):
+                            old_v = results[orig_b]["ts_validation"]
+                            new_v = r_new["ts_validation"]
+                            better = new_v["is_verified"] or (
+                                len(new_v["failure_reasons"]) < len(old_v["failure_reasons"])
+                            )
+                            if better:
+                                results[orig_b] = r_new
+                                rxn = valid_rxns[orig_b]
+                                if side == "fs":
+                                    rxn.fs_atoms = r_new["fs_atoms"].copy()
+                                    rxn.fs_graph = gr_new
+                                else:
+                                    rxn.is_atoms = r_new["is_atoms"].copy()
+                                    rxn.is_graph = gr_new
 
         # 5.1 IRC intermediate endpoint restart for one-sided shifted IRC failures
         if not reuse_states:
