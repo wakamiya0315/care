@@ -958,7 +958,12 @@ def test_v4_defaults_and_auto_num_images_heterogeneous_batch():
     assert ev.dimer_extend_unconverged is True
     assert ev.cineb_dimer_fallback is True
     assert ev.irc_precise_retry is True
+    assert ev.irc_intermediate_restart is True
+    assert ev.bond_scan_fallback is True
+    assert ev.regen_is_conformers is True
     assert ev.vib_kick_disp == pytest.approx(0.15)
+    assert ev.vib_kick_stage2_disp == pytest.approx(0.30)
+    assert ev.vib_allow_quasi_first_order is True
     assert ev.var_spring_range == (0.5, 5.0)
     assert ev.regular_neb_max_steps == 60
     assert ev.dimer_max_steps == 150
@@ -1783,3 +1788,297 @@ def test_v6_lbfgs_dimer_extension_and_cineb_fallback():
     assert v_fb["fmax"] < 0.05
     assert res_fb[0]["ts_atoms"].positions[1, 0] == pytest.approx(5.0, abs=0.02)
     assert res_fb[0]["ts_energy"] == pytest.approx(1.0, abs=0.02)
+
+
+# ---------------------------------------------------------------------------
+# CARE v7: dissociation NoneType guard, bond-stretch scan, IRC restart,
+#          2-stage v2 kick, quasi-first-order saddle (harmonic floor)
+# ---------------------------------------------------------------------------
+
+
+def test_v7_dissociation_skips_broken_lowest_ads_config():
+    """_select_intact_adsorbed_config skips a fragmented lowest-mu config instead of crashing."""
+    from care.crn.templates.dissociation import (
+        _prepare_split_context,
+        _select_intact_adsorbed_config,
+    )
+    from care.crn.utils.graph import atoms_to_graph, connectivity_signature, extract_adsorbate
+
+    # Build a small 2x2 Cu slab + H2 adsorbate: config "0" fragmented (d=3.5 A), config "1" intact (d=0.75 A)
+    base_slab = _make_test_slab().slab
+    z_top = float(base_slab.positions[:, 2].max())
+
+    broken_h2 = base_slab.copy() + Atoms(
+        "HH", positions=[[1.0, 1.0, z_top + 1.8], [4.5, 4.5, z_top + 1.8]]
+    )
+    broken_h2.set_array("atom_tags", np.array([0] * len(base_slab) + [1, 1]))
+
+    intact_h2 = base_slab.copy() + Atoms(
+        "HH", positions=[[2.0, 2.0, z_top + 1.8], [2.75, 2.0, z_top + 1.8]]
+    )
+    intact_h2.set_array("atom_tags", np.array([0] * len(base_slab) + [1, 1]))
+
+    # Confirm config "0" genuinely produces None under filter=True
+    assert (
+        atoms_to_graph(broken_h2, broken_h2.get_array("atom_tags"), surface_order=-1, filter=True)
+        is None
+    )
+    intact_g = atoms_to_graph(
+        intact_h2, intact_h2.get_array("atom_tags"), surface_order=-1, filter=True
+    )
+    assert intact_g is not None
+    # Disconnected 2H* signature
+    g_split = extract_adsorbate(intact_g).copy()
+    g_split.remove_edges_from(list(g_split.edges()))
+    target_sig = connectivity_signature(g_split)
+
+    class DummySpecies:
+        code = "H2*"
+        ads_configs = {
+            "0": {"mu": -10.5, "ase": broken_h2},  # lower energy but broken
+            "1": {"mu": -10.0, "ase": intact_h2},  # intact
+        }
+
+    cfg_key, at, gr, uv = _select_intact_adsorbed_config(
+        DummySpecies(), bond=("H", "H"), target_nx_signature=target_sig
+    )
+    assert cfg_key == "1"
+    assert gr is not None
+    assert uv is not None
+
+    ctx = _prepare_split_context(
+        DummySpecies(),
+        target_nx_signature=target_sig,
+        bond=("H", "H"),
+        evaluator=TorchSimEvaluator(model=AnalyticalTorchSimModel(), autobatch=False),
+    )
+    assert ctx["config_key"] == "1"
+    assert ctx["joined_graph"] is not None
+
+
+def test_v7_quasi_first_order_saddle_policy_and_coupled_mode_rejection():
+    """Soft secondary mode (<100 cm^-1, <=25% of |nu_1|) passes as quasi-1st-order; coupled 2nd-order rejected."""
+
+    class ConfigurableCurvatureModel(ModelInterface):
+        def __init__(self, kx: float, ky: float, kz: float = 8.0):
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_stress = False
+            self._compute_forces = True
+            self._memory_scales_with = "n_atoms"
+            self.kx = float(kx)
+            self.ky = float(ky)
+            self.kz = float(kz)
+
+        def forward(self, state: ts.SimState, **kwargs) -> dict[str, torch.Tensor]:
+            pos = state.positions.detach().clone().requires_grad_(True)
+            e_list = []
+            for s in range(state.n_systems):
+                p = pos[state.system_idx == s]
+                dx = p[1, 0] - 5.0
+                dy = p[1, 1] - 5.0
+                dz = p[1, 2] - 5.0
+                e = 1.0 + 0.5 * self.kx * dx * dx + 0.5 * self.ky * dy * dy + 0.5 * self.kz * dz * dz
+                e_list.append(e)
+            E = torch.stack(e_list)
+            F = -torch.autograd.grad(E.sum(), pos, create_graph=False)[0]
+            return {"energy": E.detach(), "forces": F.detach()}
+
+    is_at = Atoms(
+        "CuH",
+        positions=[[0.0, 0.0, 0.0], [4.0, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    is_at.set_array("atom_tags", np.array([0, 1]))
+    ts_at = is_at.copy()
+    ts_at.positions[1] = [5.0, 5.0, 5.0]
+    fs_at = is_at.copy()
+    fs_at.positions[1] = [6.0, 5.0, 5.0]
+
+    def _make_fake_res():
+        return [
+            {
+                "is_atoms": is_at.copy(),
+                "fs_atoms": fs_at.copy(),
+                "neb_images": [is_at.copy(), ts_at.copy(), fs_at.copy()],
+                "neb_energies": [0.0, 1.0, 0.0],
+                "ts_atoms": ts_at.copy(),
+                "ts_energy": 1.0,
+                "mode_vector": torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.float64),
+                "ts_validation": {
+                    "status": "verified",
+                    "is_verified": True,
+                    "failure_reasons": [],
+                },
+            }
+        ]
+
+    # Case 1: Strong reaction mode (|nu1|~1038 cm^-1) + soft frustrated mode (|nu2|~70 cm^-1, ratio~0.067)
+    ev_quasi = TorchSimEvaluator(
+        model=ConfigurableCurvatureModel(kx=-4.0, ky=-0.018),
+        autobatch=False,
+        compute_vibrations=True,
+        vib_tighten_saddle=False,
+        vib_allow_quasi_first_order=True,
+        vib_low_freq_cutoff_cm1=50.0,
+    )
+    res_q = _make_fake_res()
+    ev_quasi._attach_vibrations_and_thermo_batched(res_q, [None], [None])
+    vq = res_q[0]["ts_validation"]
+    assert vq["status"] == "verified"
+    assert vq["is_verified"] is True
+    assert vq["is_first_order_saddle"] is False
+    assert vq["is_quasi_first_order_saddle"] is True
+    assert vq["is_higher_order_saddle"] is False
+    assert vq["failure_reasons"] == []
+    th_q = res_q[0]["thermo"]
+    assert th_q["k_fwd"] / th_q["k_rev"] == pytest.approx(th_q["K_eq"], rel=1e-9)
+
+    # Case 2: Coupled modes (|nu1|~201 cm^-1, |nu2|~87 cm^-1, ratio=0.43 > 0.25) -> MUST be rejected
+    ev_coupled = TorchSimEvaluator(
+        model=ConfigurableCurvatureModel(kx=-0.15, ky=-0.028),
+        autobatch=False,
+        compute_vibrations=True,
+        vib_tighten_saddle=False,
+        vib_allow_quasi_first_order=True,
+    )
+    res_c = _make_fake_res()
+    ev_coupled._attach_vibrations_and_thermo_batched(res_c, [None], [None])
+    vc = res_c[0]["ts_validation"]
+    assert vc["status"] == "unverified"
+    assert vc["is_verified"] is False
+    assert vc["is_quasi_first_order_saddle"] is False
+    assert vc["is_higher_order_saddle"] is True
+    assert "higher_order_saddle" in vc["failure_reasons"]
+
+
+def test_v7_bond_scan_fallback_and_irc_intermediate_restart():
+    """Verify targeted bond-stretch scan and one-sided IRC intermediate restart rescue failed paths."""
+
+    class DoubleWellBondModel(ModelInterface):
+        """IS at x=4, saddle at x=5 (E=1, C=-4), FS at x=6; atom 0 fixed Cu, atom 1 fixed/stay C, atom 2 move H."""
+
+        def __init__(self):
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_stress = False
+            self._compute_forces = True
+            self._memory_scales_with = "n_atoms"
+
+        def forward(self, state: ts.SimState, **kwargs) -> dict[str, torch.Tensor]:
+            pos = state.positions.detach().clone().requires_grad_(True)
+            e_list = []
+            for s in range(state.n_systems):
+                p = pos[state.system_idx == s]
+                # Atom 1 stays anchored at (3,5,5); atom 2 crosses barrier from x=4 to x=6 via x=5
+                e_stay = 8.0 * ((p[1] - torch.tensor([3.0, 5.0, 5.0], dtype=pos.dtype)) ** 2).sum()
+                dx = p[2, 0] - 5.0
+                e_move = (dx * dx - 1.0) ** 2 + 3.0 * (p[2, 1] - 5.0) ** 2 + 3.0 * (p[2, 2] - 5.0) ** 2
+                e_list.append(e_stay + e_move)
+            E = torch.stack(e_list)
+            F = -torch.autograd.grad(E.sum(), pos, create_graph=False)[0]
+            return {"energy": E.detach(), "forces": F.detach()}
+
+    surface = _make_test_slab()
+    surface.energy = 0.0
+    rxn = _make_neb_reaction(surface)
+
+    is_at = Atoms(
+        "CuCH",
+        positions=[[0.0, 0.0, 0.0], [3.0, 5.0, 5.0], [4.0, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    is_at.set_array("atom_tags", np.array([0, 1, 1]))
+    fs_at = is_at.copy()
+    fs_at.positions[2] = [6.0, 5.0, 5.0]
+
+    ev = TorchSimEvaluator(
+        model=DoubleWellBondModel(),
+        autobatch=False,
+        num_images=5,
+        fmax=0.05,
+        max_steps=80,
+        verify_irc=True,
+        bond_scan_fallback=True,
+        bond_scan_relax_steps=15,
+        irc_intermediate_restart=True,
+    )
+
+    # 1. Bond-stretch scan directly stretches C(1)-H(2) and finds saddle at x=5
+    ev._last_split_meta[id(rxn)] = {
+        "ctx": {
+            "joined_atoms": is_at.copy(),
+            "bond_indices": (1, 2),
+            "atoms_to_move": [2],
+            "node_indices_B": [1],
+            "node_indices_C": [2],
+            "direction": np.array([1.0, 0.0, 0.0]),
+            "atom_tags_array": np.array([0, 1, 1]),
+        },
+        "target_side": "fs",
+    }
+    res_scan = [
+        {
+            "is_atoms": is_at.copy(),
+            "fs_atoms": fs_at.copy(),
+            "neb_images": [is_at.copy(), is_at.copy(), fs_at.copy()],
+            "neb_energies": [0.0, 0.1, 0.0],
+            "ts_atoms": is_at.copy(),
+            "ts_energy": 0.1,
+            "mode_vector": torch.zeros((3, 3), dtype=torch.float64),
+            "ts_validation": {
+                "status": "unverified",
+                "is_verified": False,
+                "fs_graph_valid": True,
+                "failure_reasons": ["irc_not_connected"],
+            },
+        }
+    ]
+    ev._run_bond_scan_fallback_batched(res_scan, [rxn], [0], [None], [None])
+    v_sc = res_scan[0]["ts_validation"]
+    assert v_sc["status"] == "verified"
+    assert v_sc["is_verified"] is True
+    assert v_sc["bond_scan_rescued"] is True
+    assert v_sc["irc_connected"] is True
+    assert res_scan[0]["ts_atoms"].positions[2, 0] == pytest.approx(5.0, abs=0.02)
+    assert res_scan[0]["ts_energy"] == pytest.approx(1.0, abs=0.02)
+
+    # 2. IRC intermediate restart uses shifted relaxed IS' and verifies path cleanly
+    far_is = is_at.copy()
+    far_is.positions[2] = [3.4, 5.0, 5.0]
+    res_rs = [
+        {
+            "is_atoms": far_is.copy(),
+            "fs_atoms": fs_at.copy(),
+            "neb_images": [far_is.copy(), far_is.copy(), fs_at.copy()],
+            "neb_energies": [0.5, 0.6, 0.0],
+            "ts_atoms": far_is.copy(),
+            "ts_energy": 0.6,
+            "mode_vector": torch.zeros((3, 3), dtype=torch.float64),
+            "_irc_is_atoms": is_at.copy(),
+            "_irc_fs_atoms": None,
+            "ts_validation": {
+                "status": "unverified",
+                "is_verified": False,
+                "fs_graph_valid": True,
+                "irc_connected": False,
+                "irc_is_match": True,
+                "irc_fs_match": False,
+                "irc_is_rmsd_A": 0.60,
+                "irc_fs_rmsd_A": None,
+                "failure_reasons": ["irc_not_connected"],
+            },
+        }
+    ]
+    ev._run_irc_intermediate_restart_batched(res_rs, [rxn], [None], [None], [None])
+    v_rs = res_rs[0]["ts_validation"]
+    assert v_rs["status"] == "verified"
+    assert v_rs["is_verified"] is True
+    assert v_rs["irc_restart_rescued"] is True
+    assert res_rs[0]["ts_atoms"].positions[2, 0] == pytest.approx(5.0, abs=0.02)

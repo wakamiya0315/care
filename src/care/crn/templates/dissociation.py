@@ -40,10 +40,9 @@ class BondBreaking(ElementaryReaction):
     def get_is(self) -> None:
         """Fetch the joined molecule geometry (Reactant)."""
         joined_species = [inter for inter in list(self.reactants) if isinstance(inter, AdsorbedSpecies)][0]
-        idx = min(joined_species.ads_configs, key=lambda x: joined_species.ads_configs[x]['mu'])
-        
-        self.is_atoms = joined_species.ads_configs[idx]["ase"].copy()
-        self.is_graph = atoms_to_graph(self.is_atoms, self.is_atoms.get_array("atom_tags"), surface_order=-1, filter=True)
+        _, atoms, graph, _ = _select_intact_adsorbed_config(joined_species)
+        self.is_atoms = atoms.copy()
+        self.is_graph = graph
 
     def get_fs(self, evaluator) -> None:
         """Split the joined molecule A* into fragments B* + C*."""
@@ -80,10 +79,9 @@ class BondFormation(ElementaryReaction):
     def get_fs(self) -> None:
         """Fetch C*."""
         joined_species = [inter for inter in list(self.products) if isinstance(inter, AdsorbedSpecies)][0]
-        idx = min(joined_species.ads_configs, key=lambda x: joined_species.ads_configs[x]['mu'])
-        
-        self.fs_atoms = joined_species.ads_configs[idx]["ase"].copy()
-        self.fs_graph = atoms_to_graph(self.fs_atoms, self.fs_atoms.get_array("atom_tags"), surface_order=-1, filter=True)
+        _, atoms, graph, _ = _select_intact_adsorbed_config(joined_species)
+        self.fs_atoms = atoms.copy()
+        self.fs_graph = graph
 
     def get_is(self, evaluator) -> None:
         """Generate the initial state geometry A* + B* (Reactants)."""
@@ -560,46 +558,125 @@ def _build_fragment_nx(stoic: dict, fragment_species_list: list) -> nx.Graph:
     raise ValueError(f"Fragment stoichiometry not supported: {[c.code for c in competitors]}")
 
 
+def _find_breaking_bond_in_graph(
+    joined_graph: nx.Graph,
+    atom_tags_array: np.ndarray,
+    bond: tuple,
+    target_nx_signature: tuple,
+):
+    """Identify the edge ``(u, v)`` whose removal matches ``target_nx_signature``."""
+    n_nodes = len(joined_graph)
+    adsorbate_node_ids = [i for i in range(n_nodes) if atom_tags_array[i] == 1]
+    elem1, elem2 = bond
+    potential_edges = [
+        (u, v)
+        for u, v in joined_graph.edges()
+        if (
+            (joined_graph.nodes[u]["elem"] == elem1 and joined_graph.nodes[v]["elem"] == elem2)
+            or (joined_graph.nodes[u]["elem"] == elem2 and joined_graph.nodes[v]["elem"] == elem1)
+        )
+    ]
+
+    if len(potential_edges) == 0 and len(target_nx_signature) == 2 and len(adsorbate_node_ids) >= 2:
+        return adsorbate_node_ids[0], adsorbate_node_ids[1]
+
+    for potential_u, potential_v in potential_edges:
+        data = joined_graph.copy()
+        if data.has_edge(potential_u, potential_v):
+            data.remove_edge(potential_u, potential_v)
+        adsorbate = extract_adsorbate(data)
+        if connectivity_signature(adsorbate) == target_nx_signature:
+            return potential_u, potential_v
+    return None, None
+
+
+def _select_intact_adsorbed_config(
+    joined_species: AdsorbedSpecies,
+    *,
+    bond: tuple | None = None,
+    target_nx_signature: tuple | None = None,
+    exclude_config_keys: set | None = None,
+    max_energy_above_min: float | None = None,
+):
+    """Select the lowest-energy intact adsorbed config (skipping broken/None graphs).
+
+    Iterates through ``joined_species.ads_configs`` ordered by ``mu`` ascending,
+    first with ``atoms_to_graph(..., filter=True)`` and then with ``filter=False``
+    as a fallback if every configuration failed strict surface/valence filtering.
+    When ``bond`` and ``target_nx_signature`` are supplied, requires that the
+    target breaking bond can be identified on the selected configuration.
+    """
+    if not joined_species.ads_configs:
+        raise ValueError(f"No adsorbed configurations found for {joined_species.code}.")
+
+    excluded = exclude_config_keys or set()
+    ordered_keys = sorted(
+        joined_species.ads_configs.keys(),
+        key=lambda k: joined_species.ads_configs[k]["mu"],
+    )
+    min_mu = float(joined_species.ads_configs[ordered_keys[0]]["mu"])
+
+    for use_filter in (True, False):
+        for cfg_key in ordered_keys:
+            if cfg_key in excluded:
+                continue
+            cfg = joined_species.ads_configs[cfg_key]
+            if (
+                max_energy_above_min is not None
+                and float(cfg["mu"]) - min_mu > float(max_energy_above_min)
+            ):
+                continue
+            atoms = cfg["ase"]
+            tags = atoms.get_array("atom_tags")
+            graph = atoms_to_graph(atoms, tags, surface_order=-1, filter=use_filter)
+            if graph is None:
+                continue
+            if bond is not None and target_nx_signature is not None:
+                u, v = _find_breaking_bond_in_graph(graph, tags, bond, target_nx_signature)
+                if u is None or v is None:
+                    continue
+                return cfg_key, atoms, graph, (u, v)
+            return cfg_key, atoms, graph, None
+
+    # Ultimate fallback when bond is not requested: return lowest-energy config even if unfiltered
+    if bond is None:
+        for cfg_key in ordered_keys:
+            if cfg_key in excluded:
+                continue
+            atoms = joined_species.ads_configs[cfg_key]["ase"]
+            tags = atoms.get_array("atom_tags")
+            graph = atoms_to_graph(atoms, tags, surface_order=-1, filter=False)
+            return cfg_key, atoms, graph, None
+
+    raise RuntimeError(
+        f"Could not identify an intact adsorbed config with breaking bond {bond} "
+        f"for {joined_species.code}."
+    )
+
+
 def _prepare_split_context(
     joined_species: AdsorbedSpecies,
     target_nx_signature: tuple,
     bond: tuple,
     evaluator,
+    *,
+    exclude_config_keys: set | None = None,
+    max_energy_above_min: float | None = None,
 ) -> dict:
     """Identify the breaking bond and prepare initial displaced geometry for splitting."""
-    if not joined_species.ads_configs:
-        raise ValueError(f"No adsorbed configurations found for {joined_species.code}.")
-
-    idx = min(joined_species.ads_configs, key=lambda x: joined_species.ads_configs[x]['mu'])
-    joined_atoms = joined_species.ads_configs[idx]["ase"]
+    cfg_key, joined_atoms, joined_graph, uv = _select_intact_adsorbed_config(
+        joined_species,
+        bond=bond,
+        target_nx_signature=target_nx_signature,
+        exclude_config_keys=exclude_config_keys,
+        max_energy_above_min=max_energy_above_min,
+    )
     atom_tags_array = joined_atoms.get_array("atom_tags")
-    joined_graph = atoms_to_graph(joined_atoms, atom_tags_array, surface_order=-1, filter=True)
+    u, v = uv
 
     n_nodes = len(joined_graph)
     adsorbate_node_ids = [i for i in range(n_nodes) if atom_tags_array[i] == 1]
     slab_node_ids = [i for i in range(n_nodes) if atom_tags_array[i] == 0]
-
-    elem1, elem2 = bond
-    potential_edges = [(u, v) for u, v in joined_graph.edges() if (
-        (joined_graph.nodes[u]['elem'] == elem1 and joined_graph.nodes[v]['elem'] == elem2) or 
-        (joined_graph.nodes[u]['elem'] == elem2 and joined_graph.nodes[v]['elem'] == elem1)
-    )]
-
-    u, v = None, None
-    if len(potential_edges) == 0 and len(target_nx_signature) == 2: 
-        u, v = adsorbate_node_ids[0], adsorbate_node_ids[1]
-    elif len(potential_edges) > 0:
-        for potential_u, potential_v in potential_edges:
-            data = joined_graph.copy()
-            if data.has_edge(potential_u, potential_v):
-                data.remove_edge(potential_u, potential_v)
-            adsorbate = extract_adsorbate(data)
-            if connectivity_signature(adsorbate) == target_nx_signature:
-                u, v = potential_u, potential_v
-                break
-
-    if u is None or v is None:
-        raise RuntimeError(f"Could not identify the bond {bond} to break.")
 
     node_indices_B, node_indices_C = {u}, {v}
     queue_B, queue_C = [u], [v]
@@ -640,9 +717,11 @@ def _prepare_split_context(
 
     direction = vector / np.linalg.norm(vector)
     return {
+        "config_key": cfg_key,
         "split_atoms": split_atoms,
         "base_split_atoms": deepcopy(split_atoms),
         "joined_atoms": deepcopy(joined_atoms),
+        "joined_graph": joined_graph,
         "atoms_to_move": atoms_to_move,
         "node_indices_B": node_indices_B,
         "node_indices_C": node_indices_C,

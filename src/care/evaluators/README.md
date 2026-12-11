@@ -49,8 +49,12 @@ evaluator = TorchSimEvaluator(
     num_images="auto",              # default: spacing <= 0.8 A, clamped to odd [7, 15]
     var_spring_range=(0.5, 5.0),    # default Henkelman (2000) energy-weighted variable spring
     cineb_dimer_fallback=True,      # 2-stage CI-NEB -> 1st/2nd-peak L-BFGS Dimer rescue for failed paths
+    bond_scan_fallback=True,        # 1D constrained bond-stretch scan -> adsorbate-axis L-BFGS Dimer
+    irc_intermediate_restart=True,  # restart one-sided IRC failures from shifted intermediate endpoint
+    regen_is_conformers=True,       # retry stubborn failures from alternative relaxed IS ads_configs
     dimer_extend_unconverged=True,  # L-BFGS Dimer extension (+150) for IRC-connected unconverged TSs
-    compute_vibrations=True,        # default: batched adsorbate-only FD vibrations (delta=0.005 A) + v2-kick 1st-order saddle rescue
+    compute_vibrations=True,        # default: batched adsorbate-only FD vibrations (delta=0.005 A) + 2-stage v2-kick
+    vib_allow_quasi_first_order=True,  # allow soft frustrated mode (<100 cm^-1, <=25% of |nu_1|) via harmonic floor
     vib_states="all",               # compute IS, FS, TS vibrations for dG, dG_act, K_eq, k_fwd/k_rev
     vib_temperature=298.15,         # default reference T (K); re-evaluate at any T via rxn.get_thermodynamics(T)
     vib_low_freq_cutoff_cm1=50.0,   # quasi-harmonic low-frequency floor (None for pure harmonic)
