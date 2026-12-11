@@ -1,9 +1,148 @@
 import logging
+from itertools import product
 
 import ase
+from ase.geometry import minkowski_reduce
+from ase.neighborlist import natural_cutoffs, neighbor_list
 import numpy as np
 
 logger = logging.getLogger("DockOnSurf")
+
+_CART_AXES = [
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, -1.0, 0.0],
+    [0.0, 0.0, -1.0],
+]
+
+_NONZERO_SHIFTS_26 = np.asarray(
+    [s for s in product((-1, 0, 1), repeat=3) if s != (0, 0, 0)],
+    dtype=float,
+)
+
+
+def _build_collision_context(slab, molec, norm_vect, coll_coeff, exclude_atom):
+    """Precompute slab/adsorbate geometry & cutoffs for fast exact collision checks."""
+    slab_pos = np.asarray(slab.get_positions(), dtype=float)
+    slab_cell = np.asarray(slab.get_cell(), dtype=float)
+    slab_pbc = np.asarray(slab.get_pbc(), dtype=bool)
+    vect = np.asarray(norm_vect, dtype=float)
+    norm_vect_u = vect / np.linalg.norm(vect)
+
+    normal = 0
+    for i, coord in enumerate(vect):
+        if coord == 0:
+            continue
+        normal = i
+    if vect[normal] > 0:
+        surf_height = float(slab_pos[:, normal].max())
+    else:
+        surf_height = float(slab_pos[:, normal].min())
+
+    ads_keep_idx = np.asarray(
+        [i for i in range(len(molec)) if exclude_atom is False or i != exclude_atom],
+        dtype=int,
+    )
+
+    can_use_fast_sphere = False
+    pair_cutoffs_sq = None
+    use_pbc = bool(slab_pbc.any())
+    rcell = None
+    inv_rcell = None
+    nonzero_cart_shifts = None
+
+    if coll_coeff is not False:
+        slab_cutoffs = np.asarray(natural_cutoffs(slab, mult=coll_coeff), dtype=float)
+        ads_cutoffs_all = np.asarray(natural_cutoffs(molec, mult=coll_coeff), dtype=float)
+        ads_cutoffs = ads_cutoffs_all[ads_keep_idx]
+        pair_cutoffs_sq = (ads_cutoffs[:, None] + slab_cutoffs[None, :]) ** 2
+
+        if not use_pbc:
+            can_use_fast_sphere = True
+        elif slab_pbc.all() and abs(np.linalg.det(slab_cell)) > 1e-12:
+            rcell, _ = minkowski_reduce(slab_cell, slab_pbc)
+            inv_rcell = np.linalg.inv(rcell)
+            det_abs = abs(float(np.linalg.det(rcell)))
+            heights = [
+                det_abs / float(np.linalg.norm(np.cross(rcell[(k + 1) % 3], rcell[(k + 2) % 3])))
+                for k in range(3)
+            ]
+            min_h = min(heights)
+            mol_pos = np.asarray(molec.get_positions(), dtype=float)
+            mol_diam = (
+                float(np.linalg.norm(mol_pos[:, None, :] - mol_pos[None, :, :], axis=-1).max())
+                if len(mol_pos) > 1
+                else 0.0
+            )
+            max_ads_cut = float(ads_cutoffs.max()) if len(ads_cutoffs) else 0.0
+            if mol_diam + 2.0 * max_ads_cut < min_h - 1e-6:
+                can_use_fast_sphere = True
+                nonzero_cart_shifts = _NONZERO_SHIFTS_26 @ rcell
+
+    return {
+        "slab_pos": slab_pos,
+        "slab_symbols": slab.get_chemical_symbols(),
+        "slab_cell": slab_cell,
+        "slab_pbc": slab_pbc,
+        "molec_symbols": molec.get_chemical_symbols(),
+        "vect": vect,
+        "norm_vect_u": norm_vect_u,
+        "normal": normal,
+        "surf_height": surf_height,
+        "vect_is_cart_axis": vect.tolist() in _CART_AXES,
+        "ads_keep_idx": ads_keep_idx,
+        "coll_coeff": coll_coeff,
+        "can_use_fast_sphere": can_use_fast_sphere,
+        "use_pbc": use_pbc,
+        "pair_cutoffs_sq": pair_cutoffs_sq,
+        "rcell": rcell,
+        "inv_rcell": inv_rcell,
+        "nonzero_cart_shifts": nonzero_cart_shifts,
+    }
+
+
+def _check_collision_fast_positions(ads_pos, min_height, ctx):
+    """Exact vectorized collision check using precomputed slab/adsorbate context."""
+    keep_idx = ctx["ads_keep_idx"]
+    ads_keep = ads_pos[keep_idx]
+
+    if min_height is not False:
+        if not ctx["vect_is_cart_axis"]:
+            err_msg = (
+                "'min_coll_height' option is only implemented for "
+                "'surf_norm_vect' to be one of the x, y or z axes. "
+            )
+            logger.error(err_msg)
+            raise ValueError(err_msg)
+        if len(ads_keep) > 0:
+            normal = ctx["normal"]
+            if np.any((ads_keep[:, normal] - ctx["surf_height"]) * ctx["vect"][normal] < min_height):
+                return True
+
+    if ctx["coll_coeff"] is not False and len(ads_keep) > 0:
+        dr = ads_keep[:, None, :] - ctx["slab_pos"][None, :, :]  # (N_keep, N_slab, 3)
+        pair_cutoffs_sq = ctx["pair_cutoffs_sq"]
+        if not ctx["use_pbc"]:
+            if np.any(np.einsum("ijk,ijk->ij", dr, dr) < pair_cutoffs_sq):
+                return True
+        else:
+            frac = dr @ ctx["inv_rcell"]
+            frac -= np.round(frac)
+            dr_wrap = frac @ ctx["rcell"]
+            # Fast pass: shift (0, 0, 0) catches almost all collisions immediately
+            if np.any(np.einsum("ijk,ijk->ij", dr_wrap, dr_wrap) < pair_cutoffs_sq):
+                return True
+            # Exact pass over remaining 26 Minkowski-reduced shifts
+            dr_flat = dr_wrap.reshape(-1, 3)
+            cut_flat = pair_cutoffs_sq.reshape(-1)
+            shifted = dr_flat[:, None, :] + ctx["nonzero_cart_shifts"][None, :, :]
+            d2_min = np.einsum("ijk,ijk->ij", shifted, shifted).min(axis=1)
+            if np.any(d2_min < cut_flat):
+                return True
+
+    return False
 
 
 def select_confs(conf_list: list, magns: list, num_sel: int):
@@ -417,6 +556,7 @@ def correct_coll(
     coll_coeff,
     height=2.5,
     excl_atom=False,
+    _coll_ctx=None,
 ):
     # TODO Rename this function
     """Tries to adsorb a molecule on a slab trying to avoid collisions by doing
@@ -446,10 +586,53 @@ def correct_coll(
     from copy import deepcopy
 
     slab_num_atoms = len(slab)
-    slab_molec = []
-    collision = True
     max_corr = 6  # Should be an even number
     d_angle = 180 / ((max_corr / 2.0) * num_pts)
+
+    if (
+        _coll_ctx is not None
+        and _coll_ctx["can_use_fast_sphere"]
+        and not isinstance(site_coord, str)
+    ):
+        target_shift = (
+            np.asarray(site_coord, dtype=float)
+            + height * _coll_ctx["norm_vect_u"]
+            - np.asarray(ctr_coord, dtype=float)
+        )
+        collision = True
+        num_corr = 0
+        ads_pos = None
+        while collision and num_corr <= max_corr:
+            k = num_corr * (-1) ** num_corr
+            if k != 0:
+                molec.euler_rotate(
+                    k * d_angle, k * d_angle / 2, k * d_angle, center=ctr_coord
+                )
+            ads_pos = molec.positions + target_shift
+            collision = _check_collision_fast_positions(
+                ads_pos, min_coll_height, _coll_ctx
+            )
+            num_corr += 1
+        slab_ads = ase.Atoms(
+            symbols=_coll_ctx["slab_symbols"] + _coll_ctx["molec_symbols"],
+            positions=np.vstack([_coll_ctx["slab_pos"], ads_pos]),
+            cell=_coll_ctx["slab_cell"],
+            pbc=_coll_ctx["slab_pbc"],
+        )
+        return slab_ads, collision
+
+    if slab_nghbs is None and coll_coeff is not False:
+        slab_nghbs = len(neighbor_list("i", slab, natural_cutoffs(slab, mult=coll_coeff)))
+    if molec_nghbs is None and coll_coeff is not False:
+        if excl_atom is not False:
+            m_wo = deepcopy(molec)
+            del m_wo[excl_atom]
+            molec_nghbs = len(neighbor_list("i", m_wo, natural_cutoffs(m_wo, mult=coll_coeff)))
+        else:
+            molec_nghbs = len(neighbor_list("i", molec, natural_cutoffs(molec, mult=coll_coeff)))
+
+    slab_molec = []
+    collision = True
     num_corr = 0
     while collision and num_corr <= max_corr:
         k = num_corr * (-1) ** num_corr
@@ -625,10 +808,13 @@ def ads_euler(
     @return: list of ase.Atoms object conatining all the orientations of a given
         conformer.
     """
-    from copy import deepcopy
-
     slab_ads_list = []
+    accepted_ads_positions = []
+    n_slab = len(slab)
     prealigned_molec = align_molec(orig_molec, ctr_coord, norm_vect)
+    coll_ctx = _build_collision_context(
+        slab, prealigned_molec, norm_vect, coll_coeff, excl_atom
+    )
     # rotation around z
     for alpha in np.arange(0, 360, 360 / num_pts, dtype=np.float32):
         # rotation around x'
@@ -637,7 +823,7 @@ def ads_euler(
             for gamma in np.arange(0, 360, 360 / num_pts, dtype=np.float32):
                 if beta == 0 and gamma > 0:
                     continue
-                molec = deepcopy(prealigned_molec)
+                molec = prealigned_molec.copy()
                 molec.euler_rotate(alpha, beta, gamma, center=ctr_coord)
                 slab_molec, collision = correct_coll(
                     molec,
@@ -652,19 +838,21 @@ def ads_euler(
                     coll_coeff,
                     height,
                     excl_atom,
+                    _coll_ctx=coll_ctx,
                 )
-                if not collision and not any(
-                    [
-                        np.allclose(slab_molec.positions, conf.positions)
-                        for conf in slab_ads_list
-                    ]
-                ):
-                    slab_molec.info = {**slab_molec.info, **molec.info}
-                    slab_ads_list.append(slab_molec)
-                    if h_donor is not False:
-                        slab_ads_list.extend(
-                            dissociation(slab_molec, h_donor, h_acceptor, len(slab))
-                        )
+                if not collision:
+                    ads_pos = slab_molec.positions[n_slab:]
+                    if not any(
+                        np.allclose(ads_pos, prev_pos)
+                        for prev_pos in accepted_ads_positions
+                    ):
+                        slab_molec.info = {**slab_molec.info, **molec.info}
+                        slab_ads_list.append(slab_molec)
+                        accepted_ads_positions.append(ads_pos)
+                        if h_donor is not False:
+                            slab_ads_list.extend(
+                                dissociation(slab_molec, h_donor, h_acceptor, n_slab)
+                            )
 
     return slab_ads_list
 
@@ -828,11 +1016,11 @@ def adsorb_confs(conf_list, surf, inp_vars):
     else:
         active_site_coords = sites_coords
 
-    if coll_coeff is not False:
+    if coll_coeff is not False and angles != "euler":
         surf_cutoffs = natural_cutoffs(surf, mult=coll_coeff)
         surf_nghbs = len(neighbor_list("i", surf, surf_cutoffs))
     else:
-        surf_nghbs = 0
+        surf_nghbs = None if coll_coeff is not False else 0
 
     for i, conf in enumerate(conf_list):
         molec_ctr_coords = np.array(
@@ -871,14 +1059,16 @@ def adsorb_confs(conf_list, surf, inp_vars):
                             f"barycenters. {molec_ctrs[c]} are not "
                             f"going to be excluded from collison."
                         )
-                if coll_coeff and exclude_atom is not False:
+                if coll_coeff and angles != "euler" and exclude_atom is not False:
                     conf_wo_ctr = deepcopy(conf)
                     del conf_wo_ctr[exclude_atom]
                     conf_cutoffs = natural_cutoffs(conf_wo_ctr, mult=coll_coeff)
                     molec_nghbs = len(neighbor_list("i", conf_wo_ctr, conf_cutoffs))
-                elif coll_coeff and exclude_atom is False:
+                elif coll_coeff and angles != "euler" and exclude_atom is False:
                     conf_cutoffs = natural_cutoffs(conf, mult=coll_coeff)
                     molec_nghbs = len(neighbor_list("i", conf, conf_cutoffs))
+                elif coll_coeff:
+                    molec_nghbs = None
                 else:
                     molec_nghbs = 0
                 if angles == "euler":

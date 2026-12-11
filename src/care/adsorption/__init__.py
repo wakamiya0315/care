@@ -171,10 +171,46 @@ def adapt_surface(molec_ase: Atoms,
     
     return aug_surf
 
+def _surface_active_sites_key(surface: Surface) -> tuple:
+    """Build a geometry-sensitive cache key for surface active sites."""
+    slab = surface.slab
+    return (
+        len(slab),
+        slab.get_atomic_numbers().tobytes(),
+        np.asarray(slab.get_positions(), dtype=float).tobytes(),
+        np.asarray(slab.get_cell(), dtype=float).tobytes(),
+        np.asarray(slab.get_pbc(), dtype=bool).tobytes(),
+        surface.metal,
+        surface.crystal_structure,
+        surface.facet,
+    )
+
+
+def _copy_active_sites(sites: list[dict]) -> list[dict]:
+    """Return a defensive copy of cached active-site dictionaries."""
+    copied: list[dict] = []
+    for site in sites:
+        item = {}
+        for k, v in site.items():
+            if isinstance(v, np.ndarray):
+                item[k] = v.copy()
+            elif isinstance(v, list):
+                item[k] = list(v)
+            else:
+                item[k] = v
+        copied.append(item)
+    return copied
+
+
 def get_active_sites(surface: Surface) -> list[dict]:
     """
-    Get surface active sites with ACAT or pymatgen
+    Get surface active sites with ACAT or pymatgen (cached per surface geometry).
     """
+    cache_key = _surface_active_sites_key(surface)
+    cached = getattr(surface, "_active_sites_cache", None)
+    if cached is not None and cached[0] == cache_key:
+        return _copy_active_sites(cached[1])
+
     try:
         from acat.adsorption_sites import SlabAdsorptionSites
         from acat.settings import CustomSurface
@@ -216,6 +252,7 @@ def get_active_sites(surface: Surface) -> list[dict]:
                 )
         sas = sas.get_unique_sites()
         sas = [site for site in sas if site["position"][2] > 0.65 * surface.slab_height]
+        surface._active_sites_cache = (cache_key, _copy_active_sites(sas))
         return sas
     except Exception as e:
         pmg_struct = AseAtomsAdaptor.get_structure(surface.slab)
@@ -235,6 +272,7 @@ def get_active_sites(surface: Surface) -> list[dict]:
                     "indices": indices
                 })
                 
+        surface._active_sites_cache = (cache_key, _copy_active_sites(sites_formatted))
         return sites_formatted
 
 def place_adsorbate(
@@ -305,8 +343,8 @@ def place_adsorbate(
                     config_list = []
                     while config_list == []:
                         x = generate_inp_vars(
-                            adsorbate=config,
-                            surface=slab,
+                            adsorbate=config.copy(),
+                            surface=slab.copy(),
                             ads_height=ads_height,
                             max_structures=3 if n_adsorbate >10 else 1,
                             molec_ctrs=anchor_atoms,

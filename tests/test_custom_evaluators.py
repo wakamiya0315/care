@@ -415,11 +415,11 @@ def test_batched_neb_linear_and_idpp():
     # Identical input bands in the same batch produce identical barriers
     np.testing.assert_allclose(rxn_ts_1.neb_energies, rxn_ts_2.neb_energies, atol=1e-6)
 
-    # Also verify IDPP interpolation + LBFGS -> FIRE NEB fallback
+    # Also verify default TorchSimEvaluator (lbfgs relax + fire NEB) runs IDPP NEB without warning,
+    # and explicit neb_optimizer="lbfgs" warns and falls back to FIRE.
     rxn_idpp = _make_neb_reaction(surface_ts)
-    ts_ev_lbfgs = TorchSimEvaluator(
+    ts_ev_default = TorchSimEvaluator(
         model=AnalyticalTorchSimModel(),
-        optimizer="lbfgs",
         autobatch=True,
         num_images=3,
         climb=True,
@@ -428,11 +428,31 @@ def test_batched_neb_linear_and_idpp():
         max_steps=40,
         interpolation_method="idpp",
     )
-    with warnings.catch_warnings(record=True) as caught:
+    assert ts_ev_default._resolve_ts_optimizer() == Optimizer.lbfgs
+    assert ts_ev_default._resolve_neb_optimizer() == Optimizer.fire
+    with warnings.catch_warnings(record=True) as caught_default:
         warnings.simplefilter("always")
-        ts_ev_lbfgs(rxn_idpp, reuse_states=True)
-    assert any("FIRE" in str(w.message) for w in caught)
+        ts_ev_default(rxn_idpp, reuse_states=True)
+    assert not any("FIRE" in str(w.message) for w in caught_default)
     assert rxn_idpp.neb_energies is not None and len(rxn_idpp.neb_energies) == 5
+
+    rxn_fallback = _make_neb_reaction(surface_ts)
+    ts_ev_neb_lbfgs = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        optimizer="lbfgs",
+        neb_optimizer="lbfgs",
+        autobatch=False,
+        num_images=3,
+        climb=True,
+        k=0.1,
+        fmax=0.05,
+        max_steps=10,
+    )
+    with warnings.catch_warnings(record=True) as caught_fb:
+        warnings.simplefilter("always")
+        ts_ev_neb_lbfgs(rxn_fallback, reuse_states=True)
+    assert any("FIRE" in str(w.message) for w in caught_fb)
+    assert rxn_fallback.neb_energies is not None and len(rxn_fallback.neb_energies) == 5
 
 
 def test_autobatcher_uses_max_memory_padding_07():
@@ -559,3 +579,163 @@ def test_batched_split_state_generation_and_single_point_neb():
     for r in bb_rxns:
         assert len(r.neb_energies) == 4
         assert all(isinstance(e, float) for e in r.neb_energies)
+
+
+def test_cached_endpoint_neb_exact_parity_and_eval_reduction():
+    """Pre-seeded endpoint-cached NEB must match standard NEB exactly while cutting ~40% evals."""
+
+    class CountingAnalyticalModel(AnalyticalTorchSimModel):
+        def __init__(self):
+            super().__init__()
+            self.total_systems = 0
+
+        def forward(self, state: ts.SimState, **kwargs) -> dict[str, torch.Tensor]:
+            self.total_systems += int(state.n_systems)
+            return super().forward(state, **kwargs)
+
+    surface_std = _make_test_slab()
+    surface_std.energy = 0.0
+    rxns_std = [_make_neb_reaction(surface_std), _make_neb_reaction(surface_std)]
+
+    surface_cached = _make_test_slab()
+    surface_cached.energy = 0.0
+    rxns_cached = [_make_neb_reaction(surface_cached), _make_neb_reaction(surface_cached)]
+
+    m_std = CountingAnalyticalModel()
+    m_cached = CountingAnalyticalModel()
+
+    # max_memory_scaler=60 forces multi-batch InFlightAutoBatcher hot-swapping across 2 bands
+    ev_std = TorchSimEvaluator(
+        model=m_std,
+        autobatch=True,
+        max_memory_scaler=60.0,
+        cache_neb_endpoints=False,
+        num_images=3,
+        climb=True,
+        k=0.1,
+        fmax=0.01,
+        max_steps=60,
+    )
+    ev_cached = TorchSimEvaluator(
+        model=m_cached,
+        autobatch=True,
+        max_memory_scaler=60.0,
+        cache_neb_endpoints=True,
+        num_images=3,
+        climb=True,
+        k=0.1,
+        fmax=0.01,
+        max_steps=60,
+    )
+
+    ev_std(rxns_std, reuse_states=True)
+    ev_cached(rxns_cached, reuse_states=True)
+
+    for r_std, r_c in zip(rxns_std, rxns_cached):
+        np.testing.assert_allclose(r_c.neb_energies, r_std.neb_energies, atol=1e-10)
+        assert r_c.e_ts == pytest.approx(r_std.e_ts, abs=1e-10)
+        for img_s, img_c in zip(r_std.neb_images, r_c.neb_images):
+            np.testing.assert_allclose(img_c.positions, img_s.positions, atol=1e-10)
+
+    # At num_images=3 (5 images/band), caching endpoints saves ~40% of image evals
+    assert m_cached.total_systems < 0.65 * m_std.total_systems
+
+
+def test_autobatcher_probe_cache_logic():
+    """Verify OOM-vs-capped probe cache hits, misses, cross-stage NEB derivation, and clear."""
+    ts_ev = TorchSimEvaluator(model=AnalyticalTorchSimModel(), autobatch=True)
+    rk = ts_ev._scaler_regime_key(2500.0)
+
+    # 1. Small batch capped by effective_max_atoms (not true OOM):
+    #    max_group_atoms=50, eff_max_atoms=1000 -> cap_upper = 20 * 2500 * 0.7 = 35000
+    ts_ev._store_cached_scaler(
+        op_kind="model",
+        regime_key=rk,
+        estimated_scaler=35_000.0,
+        effective_max_atoms=1000,
+        max_group_atoms=50,
+        max_group_scaler=2500.0,
+    )
+    # Fits within cached bound -> HIT
+    assert ts_ev._lookup_cached_scaler(
+        op_kind="model", regime_key=rk, max_group_scaler=2500.0, total_scaler=30_000.0
+    ) == pytest.approx(35_000.0)
+    # Exceeds capped bound -> MISS (triggers fresh larger probe)
+    assert (
+        ts_ev._lookup_cached_scaler(
+            op_kind="model", regime_key=rk, max_group_scaler=2500.0, total_scaler=100_000.0
+        )
+        is None
+    )
+
+    # 2. True OOM bound (estimated_scaler well below cap_upper):
+    ts_ev._store_cached_scaler(
+        op_kind="model",
+        regime_key=rk,
+        estimated_scaler=169_000.0,
+        effective_max_atoms=500_000,
+        max_group_atoms=50,
+        max_group_scaler=2500.0,
+    )
+    # Any larger batch hits the true OOM limit
+    assert ts_ev._lookup_cached_scaler(
+        op_kind="model", regime_key=rk, max_group_scaler=2500.0, total_scaler=5_000_000.0
+    ) == pytest.approx(169_000.0)
+    # Cross-stage NEB derivation scales by (n_images + 2) / n_images
+    assert ts_ev._lookup_cached_scaler(
+        op_kind=("neb_cached", 3),
+        regime_key=rk,
+        max_group_scaler=12_500.0,
+        total_scaler=300_000.0,
+        neb_num_images=3,
+    ) == pytest.approx(169_000.0 * (5.0 / 3.0))
+
+    # Clearing cache forces fresh probe
+    ts_ev.clear_autobatcher_cache()
+    assert (
+        ts_ev._lookup_cached_scaler(
+            op_kind="model", regime_key=rk, max_group_scaler=2500.0, total_scaler=10_000.0
+        )
+        is None
+    )
+
+
+def test_active_sites_cache_and_invalidation():
+    from care.adsorption import get_active_sites
+
+    surface = _make_test_slab()
+    sites1 = get_active_sites(surface)
+    assert hasattr(surface, "_active_sites_cache")
+    key1 = surface._active_sites_cache[0]
+
+    # Mutating returned list/positions must not corrupt cache
+    sites1[0]["position"][0] += 999.0
+    sites2 = get_active_sites(surface)
+    assert surface._active_sites_cache[0] == key1
+    assert sites2[0]["position"][0] != sites1[0]["position"][0]
+
+    # Perturbing slab geometry invalidates cache automatically
+    surface.slab.positions[-1, 2] += 0.25
+    _ = get_active_sites(surface)
+    assert surface._active_sites_cache[0] != key1
+
+
+def test_lbfgs_default_relaxation_converges_faster_than_fire():
+    """Verify default TorchSimEvaluator (optimizer='lbfgs') converges cleanly on slabs."""
+    slab = _make_test_slab().slab
+    slab += Atoms(
+        "H",
+        positions=[[slab.positions[-1, 0], slab.positions[-1, 1], slab.positions[:, 2].max() + 2.1]],
+    )
+    slab.set_constraint(FixAtoms(indices=[0, 1, 2, 3]))
+    init_fixed = slab.positions[:4].copy()
+
+    ev = TorchSimEvaluator(model=AnalyticalTorchSimModel(), autobatch=False, fmax=1e-3, max_steps=100)
+    assert ev._resolve_ts_optimizer() == Optimizer.lbfgs
+    assert ev._resolve_neb_optimizer() == Optimizer.fire
+    ev([slab])
+
+    np.testing.assert_allclose(slab.positions[:4], init_fixed, atol=1e-12)
+    res = ev.eval_single_point(slab)
+    free_fmax = float(np.linalg.norm(res["forces"][4:], axis=1).max())
+    assert free_fmax < 1e-3

@@ -6,6 +6,7 @@ import pathlib
 import re
 import shutil
 import sys
+import threading
 import warnings
 
 CURRENT_DIR = pathlib.Path(__file__).parent.resolve()
@@ -21,25 +22,50 @@ def setup_julia():
             "Or run: curl -fsSL https://install.julialang.org | sh"
         )
 
+_SILENT_LOCK = threading.Lock()
+_SILENT_STDOUT_COUNT = 0
+_SILENT_LOG_COUNT = 0
+_SILENT_ORIG_STDOUT = None
+_SILENT_DEVNULL = None
+_SILENT_PREV_LOG_LEVEL = logging.NOTSET
+
+
 @contextmanager
 def silent_context(suppress_stdout=True, suppress_logging=True):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+    global _SILENT_STDOUT_COUNT, _SILENT_LOG_COUNT
+    global _SILENT_ORIG_STDOUT, _SILENT_DEVNULL, _SILENT_PREV_LOG_LEVEL
+
+    with _SILENT_LOCK:
         if suppress_logging:
-            previous_log_level = logging.root.manager.disable
-            logging.disable(logging.CRITICAL)
-        old_stdout = sys.stdout
+            if _SILENT_LOG_COUNT == 0:
+                _SILENT_PREV_LOG_LEVEL = logging.root.manager.disable
+                logging.disable(logging.CRITICAL)
+            _SILENT_LOG_COUNT += 1
         if suppress_stdout:
-            sys.stdout = open(os.devnull, 'w')
-            
-        try:
+            if _SILENT_STDOUT_COUNT == 0:
+                _SILENT_ORIG_STDOUT = sys.stdout
+                _SILENT_DEVNULL = open(os.devnull, 'w')
+                sys.stdout = _SILENT_DEVNULL
+            _SILENT_STDOUT_COUNT += 1
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
             yield
-        finally:
+    finally:
+        with _SILENT_LOCK:
             if suppress_stdout:
-                sys.stdout.close()
-                sys.stdout = old_stdout
+                _SILENT_STDOUT_COUNT -= 1
+                if _SILENT_STDOUT_COUNT == 0:
+                    sys.stdout = _SILENT_ORIG_STDOUT
+                    if _SILENT_DEVNULL is not None:
+                        _SILENT_DEVNULL.close()
+                        _SILENT_DEVNULL = None
+                    _SILENT_ORIG_STDOUT = None
             if suppress_logging:
-                logging.disable(previous_log_level)
+                _SILENT_LOG_COUNT -= 1
+                if _SILENT_LOG_COUNT == 0:
+                    logging.disable(_SILENT_PREV_LOG_LEVEL)
 
 def format_reaction(s: str) -> str:
     subscript_map = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")

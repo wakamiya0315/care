@@ -7,6 +7,7 @@ from collections import defaultdict
 from itertools import product
 
 from ase import Atoms
+from ase.geometry import find_mic
 import matplotlib.pyplot as plt
 import numpy as np
 from networkx import (
@@ -21,6 +22,8 @@ from networkx import (
 from scipy.spatial import Voronoi
 
 from care.constants import CORDERO, RGB_COLORS
+
+_MIRRORS_27 = np.asarray(list(product([-1, 0, 1], repeat=3)), dtype=float)
 
 
 def get_voronoi_neighbourlist(
@@ -46,49 +49,45 @@ def get_voronoi_neighbourlist(
     """
 
     # First necessary condition for two atoms to be linked: Sharing a Voronoi facet
-    coords_arr = np.repeat(
-        np.expand_dims(np.copy(atoms.get_scaled_positions()), axis=0), 27, axis=0
-    )
-    mirrors = np.repeat(
-        np.expand_dims(np.asarray(list(product([-1, 0, 1], repeat=3))), 1),
-        coords_arr.shape[1],
-        axis=1,
-    )
-    corrected_coords = np.reshape(
-        coords_arr + mirrors,
-        (coords_arr.shape[0] * coords_arr.shape[1], coords_arr.shape[2]),
-    )
-    corrected_coords = np.dot(corrected_coords, atoms.get_cell())
-    translator = np.tile(np.arange(coords_arr.shape[1]), coords_arr.shape[0])
+    n_atoms = len(atoms)
+    if n_atoms <= 1:
+        return np.empty((0, 2), dtype=int)
+
+    scaled = np.asarray(atoms.get_scaled_positions(), dtype=float)
+    cell = np.asarray(atoms.get_cell(), dtype=float)
+    corrected_coords = (scaled[None, :, :] + _MIRRORS_27[:, None, :]).reshape(-1, 3) @ cell
+    translator = np.tile(np.arange(n_atoms), 27)
     vor_bonds = Voronoi(corrected_coords)
     pairs_corr = translator[vor_bonds.ridge_points]
     pairs_corr = np.unique(np.sort(pairs_corr, axis=1), axis=0)
-    pairs_corr = np.delete(
-        pairs_corr, np.argwhere(pairs_corr[:, 0] == pairs_corr[:, 1]), axis=0
-    )
+    pairs_corr = pairs_corr[pairs_corr[:, 0] != pairs_corr[:, 1]]
+    if len(pairs_corr) == 0:
+        return np.empty((0, 2), dtype=int)
+
+    pos = np.asarray(atoms.get_positions(), dtype=float)
+    i_idx = pairs_corr[:, 0]
+    j_idx = pairs_corr[:, 1]
+    dr = pos[j_idx] - pos[i_idx]
+    if np.any(atoms.pbc):
+        _, dists = find_mic(dr, cell=cell, pbc=atoms.pbc)
+    else:
+        dists = np.linalg.norm(dr, axis=1)
+
+    symbols = atoms.get_chemical_symbols()
+    radii = np.array([CORDERO[s] for s in symbols], dtype=float)
+    tags = np.asarray(atom_tags, dtype=int)
+    base_thresh = radii[i_idx] + radii[j_idx] + tol
+    cross = tags[i_idx] != tags[j_idx]
+    surf_rad = np.where(tags[i_idx] == 1, radii[j_idx], radii[i_idx])
+    has_cross = bool(np.any(cross))
+
     increment = 0.0
-    pairs = []
     while True:
-        pairs.clear()
-        for i, j in pairs_corr:
-            a1, a2 = atoms[i].symbol, atoms[j].symbol
-            d = atoms.get_distance(i, j, mic=True)
-
-            # base threshold
-            thresh = CORDERO[a1] + CORDERO[a2] + tol
-
-            # scaling correction if crossing adsorbate ↔ substrate boundary
-            if atom_tags[i] != atom_tags[j]:
-                corr = max(scaling_factor + increment - 1.0, 0)
-                if atom_tags[i] == 1:  # i is adsorbate
-                    thresh += corr * CORDERO[a2]
-                else:  # j is adsorbate
-                    thresh += corr * CORDERO[a1]
-
-            if d <= thresh:
-                pairs.append((i, j))
-        if any(atom_tags[i] != atom_tags[j] for i, j in pairs):
-            return np.sort(np.array(pairs, dtype=int), axis=1)
+        corr = max(scaling_factor + increment - 1.0, 0.0)
+        thresh = base_thresh + np.where(cross, corr * surf_rad, 0.0)
+        mask = dists <= thresh
+        if not has_cross or np.any(mask & cross):
+            return np.sort(pairs_corr[mask], axis=1)
         increment += 0.2
 
 
@@ -139,9 +138,10 @@ def atoms_to_graph(
         adsorption_ensemble = adsorption_ensemble.union(surface_ensemble)
         if len(adsorption_ensemble) == len(atoms):
             break
+    symbols = atoms.get_chemical_symbols()
     graph = Graph()
     graph.add_nodes_from(list(adsorption_ensemble))
-    set_node_attributes(graph, {i: atoms[i].symbol for i in graph.nodes()}, "elem")
+    set_node_attributes(graph, {i: symbols[i] for i in graph.nodes()}, "elem")
     set_node_attributes(graph, {i: i for i in graph.nodes()}, "idx")
     set_node_attributes(graph, {i: atom_tags[i] for i in graph.nodes()}, "atom_tags")
     ensemble_neighbour_list = [
