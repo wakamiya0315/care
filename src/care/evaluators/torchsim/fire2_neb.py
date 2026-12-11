@@ -351,6 +351,107 @@ class _GroupedNEBFIRE2:
         return new_pos
 
 
+class _GroupedDimerLBFGS:
+    """Curvature-guarded batched L-BFGS translator for Improved Dimer (per-band history).
+
+    Uses standard two-loop L-BFGS on each band's effective translation force
+    ``F_eff = F - 2(F·n)n`` in ``float64`` for numerical stability. Whenever the
+    secant curvature condition ``s·y > 0`` fails (e.g. after a large dimer-axis
+    rotation or in a positive-curvature region) or the search direction is not
+    aligned with ``F_eff``, that band resets its history and falls back to a
+    damped steepest step bounded by ``maxstep``.
+    """
+
+    def __init__(
+        self,
+        n_bands: int,
+        *,
+        maxstep: float = 0.05,
+        memory: int = 10,
+        init_scale: float = 0.05,
+    ) -> None:
+        self.maxstep = float(maxstep)
+        self.memory = max(2, int(memory))
+        self.init_scale = float(init_scale)
+        self.states: list[dict[str, Any]] = [
+            {"prev_x": None, "prev_g": None, "s": [], "y": [], "rho": []}
+            for _ in range(n_bands)
+        ]
+
+    def step_bands(
+        self,
+        active_orig_ids: list[int],
+        pos_cat: torch.Tensor,
+        f_cat: torch.Tensor,
+        band_atom_slices: list[tuple[int, int]],
+    ) -> torch.Tensor:
+        new_pos = pos_cat.clone()
+        for orig_id, (a0, a1) in zip(active_orig_ids, band_atom_slices):
+            st = self.states[orig_id]
+            x = pos_cat[a0:a1].detach().to(torch.float64).reshape(-1)
+            g = -f_cat[a0:a1].detach().to(torch.float64).reshape(-1)
+
+            if st["prev_x"] is not None:
+                s = x - st["prev_x"]
+                y = g - st["prev_g"]
+                sy = float(torch.dot(s, y).item())
+                sn = float(s.norm().item())
+                yn = float(y.norm().item())
+                if sy > 1e-10 * sn * yn and sy > 1e-14:
+                    st["s"].append(s)
+                    st["y"].append(y)
+                    st["rho"].append(1.0 / sy)
+                    if len(st["s"]) > self.memory:
+                        st["s"].pop(0)
+                        st["y"].pop(0)
+                        st["rho"].pop(0)
+                else:
+                    # Non-positive curvature along effective force -> safe reset
+                    st["s"].clear()
+                    st["y"].clear()
+                    st["rho"].clear()
+
+            # Two-loop recursion for search direction d = -H * g
+            q = g.clone()
+            m = len(st["s"])
+            alphas = [0.0] * m
+            for i in range(m - 1, -1, -1):
+                a_i = st["rho"][i] * float(torch.dot(st["s"][i], q).item())
+                alphas[i] = a_i
+                q = q - a_i * st["y"][i]
+
+            if m > 0:
+                yy = float(torch.dot(st["y"][-1], st["y"][-1]).item())
+                sy_last = 1.0 / st["rho"][-1]
+                gamma = float(np.clip(sy_last / max(yy, 1e-14), 0.005, 0.25))
+            else:
+                gamma = self.init_scale
+            r = gamma * q
+
+            for i in range(m):
+                beta = st["rho"][i] * float(torch.dot(st["y"][i], r).item())
+                r = r + st["s"][i] * (alphas[i] - beta)
+
+            step_vec = -r  # descent along g = -F_eff
+            if float(torch.dot(step_vec, -g).item()) <= 0.0:
+                st["s"].clear()
+                st["y"].clear()
+                st["rho"].clear()
+                step_vec = -self.init_scale * g
+
+            step_atoms = step_vec.reshape(-1, 3)
+            max_atom_disp = float(step_atoms.norm(dim=-1).max().item()) if len(step_atoms) else 0.0
+            if max_atom_disp > self.maxstep and max_atom_disp > 1e-12:
+                step_atoms = step_atoms * (self.maxstep / max_atom_disp)
+
+            st["prev_x"] = x.clone()
+            st["prev_g"] = g.clone()
+            new_pos[a0:a1] = pos_cat[a0:a1] + step_atoms.to(
+                device=pos_cat.device, dtype=pos_cat.dtype
+            )
+        return new_pos
+
+
 def _eval_images_chunked(
     model: ModelInterface,
     state: "ts.SimState",
@@ -773,6 +874,8 @@ def run_batched_improved_dimer(
     is_list: Sequence[Atoms],
     *,
     band_indices: Optional[Sequence[int]] = None,
+    peak_indices_override: Optional[dict[int, int]] = None,
+    translation_method: str = "fire2",
     max_steps: int = 150,
     fmax: float = 0.05,
     dR: float = 0.01,
@@ -821,10 +924,14 @@ def run_batched_improved_dimer(
         e_b = neb_diag["band_energies"][orig_b]
         e_ref = float(max(e_b[0].item(), e_b[-1].item()))
         int_e = e_b[1:-1]
-        best_loc = int(torch.argmax(int_e).item())
-        peak_img = best_loc + 1
+        if peak_indices_override is not None and orig_b in peak_indices_override:
+            peak_img = int(peak_indices_override[orig_b])
+            peak_e = float(e_b[peak_img].item())
+        else:
+            best_loc = int(torch.argmax(int_e).item())
+            peak_img = best_loc + 1
+            peak_e = float(int_e[best_loc].item())
         peak_img_indices.append(peak_img)
-        peak_e = float(int_e[best_loc].item())
         init_energies.append(peak_e)
         has_bar = peak_e > (e_ref + barrier_tol)
         is_barrierless.append(not has_bar)
@@ -892,13 +999,17 @@ def run_batched_improved_dimer(
             off += na
         return e_out, f_out
 
-    opt = _GroupedNEBFIRE2(
-        n_sel,
-        [r.shape[0] for r in R0_list],
-        device=device,
-        dtype=dtype,
-        maxstep=maxstep,
-    )
+    trans_key = str(translation_method).strip().lower()
+    if trans_key == "lbfgs":
+        opt: Any = _GroupedDimerLBFGS(n_sel, maxstep=maxstep)
+    else:
+        opt = _GroupedNEBFIRE2(
+            n_sel,
+            [r.shape[0] for r in R0_list],
+            device=device,
+            dtype=dtype,
+            maxstep=maxstep,
+        )
 
     converged = list(is_barrierless)
     conv_step = [0 if bl else -1 for bl in is_barrierless]

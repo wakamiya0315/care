@@ -304,11 +304,15 @@ class TorchSimEvaluator(UniversalEvaluator):
         num_images: Union[int, str] = "auto",
         target_image_spacing: float = 0.8,
         min_images: int = 7,
-        max_images: int = 11,
+        max_images: int = 15,
         k: float = 0.5,
         var_spring_range: Optional[tuple[float, float]] = (0.5, 5.0),
         regular_neb_max_steps: int = 60,
         dimer_max_steps: int = 150,
+        dimer_extend_unconverged: bool = True,
+        dimer_extend_max_steps: int = 150,
+        cineb_dimer_fallback: bool = True,
+        cineb_fallback_max_steps: int = 120,
         neb_max_steps: Optional[int] = None,
         neb_maxstep: float = 0.1,
         dimer_maxstep: float = 0.05,
@@ -329,6 +333,9 @@ class TorchSimEvaluator(UniversalEvaluator):
         irc_fmax: Optional[float] = None,
         irc_fire2_fallback: bool = True,
         irc_fallback_max_steps: int = 120,
+        irc_precise_retry: bool = True,
+        irc_precise_disp: float = 0.06,
+        irc_precise_max_steps: int = 160,
         irc_site_shift_tol: float = 0.75,
         regenerate_failed_endpoints: bool = True,
         regen_azimuths: int = 6,
@@ -340,7 +347,8 @@ class TorchSimEvaluator(UniversalEvaluator):
         vib_imag_tol_cm1: float = 50.0,
         vib_tighten_saddle: bool = True,
         vib_tighten_fmax: float = 0.015,
-        vib_tighten_max_steps: int = 80,
+        vib_tighten_max_steps: int = 120,
+        vib_kick_disp: float = 0.15,
         vib_include_unverified: bool = False,
         memory_scales_with: Optional[str] = None,
         cutoff: Optional[float] = None,
@@ -464,6 +472,10 @@ class TorchSimEvaluator(UniversalEvaluator):
         self.var_spring_range = var_spring_val
         self.regular_neb_max_steps = int(regular_neb_max_steps)
         self.dimer_max_steps = int(dimer_max_steps)
+        self.dimer_extend_unconverged = bool(dimer_extend_unconverged)
+        self.dimer_extend_max_steps = max(1, int(dimer_extend_max_steps))
+        self.cineb_dimer_fallback = bool(cineb_dimer_fallback)
+        self.cineb_fallback_max_steps = max(1, int(cineb_fallback_max_steps))
         self.neb_max_steps = int(neb_max_steps) if neb_max_steps is not None else None
         self.neb_maxstep = float(neb_maxstep)
         self.dimer_maxstep = float(dimer_maxstep)
@@ -484,6 +496,9 @@ class TorchSimEvaluator(UniversalEvaluator):
         self.irc_fmax = float(irc_fmax) if irc_fmax is not None else None
         self.irc_fire2_fallback = bool(irc_fire2_fallback)
         self.irc_fallback_max_steps = max(1, int(irc_fallback_max_steps))
+        self.irc_precise_retry = bool(irc_precise_retry)
+        self.irc_precise_disp = float(irc_precise_disp)
+        self.irc_precise_max_steps = max(1, int(irc_precise_max_steps))
         self.irc_site_shift_tol = float(irc_site_shift_tol)
         self.regenerate_failed_endpoints = bool(regenerate_failed_endpoints)
         self.regen_azimuths = max(1, int(regen_azimuths))
@@ -500,6 +515,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         self.vib_tighten_saddle = bool(vib_tighten_saddle)
         self.vib_tighten_fmax = float(vib_tighten_fmax)
         self.vib_tighten_max_steps = max(1, int(vib_tighten_max_steps))
+        self.vib_kick_disp = float(vib_kick_disp)
         self.vib_include_unverified = bool(vib_include_unverified)
         self.autobatch = bool(autobatch)
         self.max_memory_padding = float(max_memory_padding)
@@ -2083,12 +2099,23 @@ class TorchSimEvaluator(UniversalEvaluator):
         fs_list: list[Atoms],
         is_sigs: list[Optional[tuple]],
         fs_sigs: list[Optional[tuple]],
+        *,
+        curvatures: Optional[list[Optional[float]]] = None,
+        disps_from_neb: Optional[list[Optional[float]]] = None,
+        allow_precise_retry: bool = True,
+        disp_override: Optional[float] = None,
+        optimizer_override: Optional[Union[str, "Optimizer"]] = None,
+        max_steps_override: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         """Verify TS <-> IS/FS connectivity via batched two-sided unstable-mode relaxation."""
         if not ts_atoms_list:
             return []
 
         n_cand = len(ts_atoms_list)
+        eff_disp = self.irc_disp if disp_override is None else float(disp_override)
+        eff_steps = (
+            self.irc_max_steps if max_steps_override is None else int(max_steps_override)
+        )
         displaced_atoms: list[Atoms] = []
         for ts_at, n_hat in zip(ts_atoms_list, mode_vectors):
             n_np = n_hat.detach().cpu().numpy().copy()
@@ -2100,20 +2127,21 @@ class TorchSimEvaluator(UniversalEvaluator):
                 n_np = n_np / norm
             for sign in (+1.0, -1.0):
                 at = ts_at.copy()
-                at.set_positions(ts_at.get_positions() + sign * self.irc_disp * n_np)
+                at.set_positions(ts_at.get_positions() + sign * eff_disp * n_np)
                 displaced_atoms.append(at)
 
         irc_fmax = self.fmax if self.irc_fmax is None else self.irc_fmax
         irc_energies, _, irc_fmaxs = self._run_relax_batch(
             displaced_atoms,
-            max_steps_override=self.irc_max_steps,
+            max_steps_override=eff_steps,
             fmax_override=irc_fmax,
+            optimizer_override=optimizer_override,
             return_fmax=True,
         )
 
         # Fallback damped FIRE relaxation for any IRC endpoints that did not converge under L-BFGS
         fallback_used = [False] * len(displaced_atoms)
-        if self.irc_fire2_fallback and self.max_steps >= 20:
+        if self.irc_fire2_fallback and optimizer_override is None and self.max_steps >= 20:
             unconv_idx = [k for k, fm in enumerate(irc_fmaxs) if fm >= irc_fmax]
             if unconv_idx:
                 fb_atoms = [displaced_atoms[k] for k in unconv_idx]
@@ -2228,6 +2256,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                     "irc_fs_match": bool(fs_match),
                     "irc_converged": irc_conv,
                     "irc_fallback_used": bool(fallback_used[idx_p] or fallback_used[idx_m]),
+                    "irc_precise_rescued": False,
                     "irc_e_is_side": round(e_is_side, 5) if e_is_side is not None else None,
                     "irc_e_fs_side": round(e_fs_side, 5) if e_fs_side is not None else None,
                     "irc_is_rmsd_A": rmsd_is,
@@ -2235,6 +2264,43 @@ class TorchSimEvaluator(UniversalEvaluator):
                     "irc_site_shifted": site_shifted,
                 }
             )
+
+        # Precise small-displacement damped-FIRE IRC retry for strong bond-cleavage saddles
+        # where large L-BFGS steps may have overshot a shallow basin into a side channel
+        if (
+            allow_precise_retry
+            and self.irc_precise_retry
+            and self.max_steps >= 20
+        ):
+            retry_idx: list[int] = []
+            for i, res in enumerate(results):
+                if res["irc_connected"]:
+                    continue
+                c_i = curvatures[i] if (curvatures is not None and i < len(curvatures)) else None
+                d_i = disps_from_neb[i] if (disps_from_neb is not None and i < len(disps_from_neb)) else None
+                strong_curv = c_i is None or (math.isfinite(c_i) and c_i < -1.5)
+                near_neb = d_i is None or (math.isfinite(d_i) and d_i < 1.2)
+                if strong_curv and near_neb:
+                    retry_idx.append(i)
+            if retry_idx:
+                precise_res = self._verify_ts_irc_batched(
+                    [ts_atoms_list[i] for i in retry_idx],
+                    [mode_vectors[i] for i in retry_idx],
+                    [ts_energies[i] for i in retry_idx],
+                    [is_list[i] for i in retry_idx],
+                    [fs_list[i] for i in retry_idx],
+                    [is_sigs[i] for i in retry_idx],
+                    [fs_sigs[i] for i in retry_idx],
+                    allow_precise_retry=False,
+                    disp_override=self.irc_precise_disp,
+                    optimizer_override=Optimizer.fire,
+                    max_steps_override=self.irc_precise_max_steps,
+                )
+                for orig_i, p_res in zip(retry_idx, precise_res):
+                    if p_res["irc_connected"]:
+                        p_res["irc_precise_rescued"] = True
+                        results[orig_i] = p_res
+
         return results
 
     def _build_mini_dimer_diag(
@@ -2869,6 +2935,8 @@ class TorchSimEvaluator(UniversalEvaluator):
                     [fs_list[b] for b in irc_indices],
                     [is_sigs[b] for b in irc_indices],
                     [fs_sigs[b] for b in irc_indices],
+                    curvatures=[curv_list[b] for b in irc_indices],
+                    disps_from_neb=[disp_list[b] for b in irc_indices],
                 )
                 for b, r_irc in zip(irc_indices, irc_res):
                     irc_map[b] = r_irc
@@ -2925,6 +2993,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                 "irc_fs_match": irc_info.get("irc_fs_match"),
                 "irc_converged": irc_info.get("irc_converged"),
                 "irc_fallback_used": irc_info.get("irc_fallback_used"),
+                "irc_precise_rescued": irc_info.get("irc_precise_rescued"),
                 "irc_e_is_side": irc_info.get("irc_e_is_side"),
                 "irc_e_fs_side": irc_info.get("irc_e_fs_side"),
                 "irc_is_rmsd_A": irc_info.get("irc_is_rmsd_A"),
@@ -3018,23 +3087,69 @@ class TorchSimEvaluator(UniversalEvaluator):
 
                 if tight_indices:
                     eff_tight_fmax = min(self.vib_tighten_fmax, self.fmax)
-                    triples = [
-                        (
-                            results[b]["is_atoms"],
-                            results[b]["ts_atoms"],
-                            results[b]["fs_atoms"],
-                        )
-                        for b in tight_indices
-                    ]
-                    tri_e = [
-                        (
-                            float(results[b]["neb_energies"][0]),
-                            float(results[b]["ts_energy"]),
-                            float(results[b]["neb_energies"][-1]),
-                        )
-                        for b in tight_indices
-                    ]
-                    tri_modes = [results[b]["mode_vector"] for b in tight_indices]
+                    cand_orig_b: list[int] = []
+                    cand_kick_vals: list[float] = []
+                    triples: list[tuple[Atoms, Atoms, Atoms]] = []
+                    tri_e: list[tuple[float, float, float]] = []
+                    tri_modes: list[torch.Tensor] = []
+
+                    for b in tight_indices:
+                        ts_base = results[b]["ts_atoms"]
+                        na = len(ts_base)
+                        v_ts = vib_map[(b, "ts")]
+                        sel = v_ts.get("indices", [])
+                        imag_modes = v_ts.get("imag_modes_cart", [])
+                        fixed = _extract_fixed_indices(ts_base)
+
+                        # Primary mode v1 from Hessian if available, else Dimer mode vector
+                        if len(imag_modes) >= 1 and len(sel) == len(imag_modes[0]):
+                            v1_full = np.zeros((na, 3), dtype=np.float64)
+                            v1_full[sel] = imag_modes[0]
+                            if fixed:
+                                v1_full[fixed] = 0.0
+                            n1 = float(np.linalg.norm(v1_full))
+                            if n1 > 1e-12:
+                                v1_full /= n1
+                            mode_t = torch.tensor(
+                                v1_full, device=self._torch_device, dtype=self.dtype
+                            )
+                        else:
+                            mode_t = results[b]["mode_vector"]
+
+                        kicks: list[tuple[float, Optional[np.ndarray]]] = [(0.0, None)]
+                        if (
+                            self.vib_kick_disp > 0.0
+                            and len(imag_modes) >= 2
+                            and len(sel) == len(imag_modes[1])
+                        ):
+                            v2_full = np.zeros((na, 3), dtype=np.float64)
+                            v2_full[sel] = imag_modes[1]
+                            if fixed:
+                                v2_full[fixed] = 0.0
+                            n2 = float(np.linalg.norm(v2_full))
+                            if n2 > 1e-12:
+                                v2_full /= n2
+                                kicks.append((+self.vib_kick_disp, v2_full))
+                                kicks.append((-self.vib_kick_disp, v2_full))
+
+                        e_is_b = float(results[b]["neb_energies"][0])
+                        e_fs_b = float(results[b]["neb_energies"][-1])
+                        e_ts_b = float(results[b]["ts_energy"])
+                        e_peak_guard = max(e_ts_b, max(e_is_b, e_fs_b) + 1.0)
+                        for kick_mag, v2_vec in kicks:
+                            ts_start = ts_base.copy()
+                            if v2_vec is not None and kick_mag != 0.0:
+                                ts_start.set_positions(
+                                    ts_base.get_positions() + kick_mag * v2_vec
+                                )
+                            cand_orig_b.append(b)
+                            cand_kick_vals.append(kick_mag)
+                            triples.append(
+                                (results[b]["is_atoms"], ts_start, results[b]["fs_atoms"])
+                            )
+                            tri_e.append((e_is_b, e_peak_guard, e_fs_b))
+                            tri_modes.append(mode_t)
+
                     mini_diag = self._build_mini_dimer_diag(triples, tri_e, tri_modes)
                     eff_scaler = (
                         self.max_memory_scaler
@@ -3044,8 +3159,9 @@ class TorchSimEvaluator(UniversalEvaluator):
                     tight_dimer = run_batched_improved_dimer(
                         mini_diag,
                         self.model,
-                        [results[b]["is_atoms"] for b in tight_indices],
-                        band_indices=list(range(len(tight_indices))),
+                        [results[b]["is_atoms"] for b in cand_orig_b],
+                        band_indices=list(range(len(cand_orig_b))),
+                        translation_method="lbfgs",
                         max_steps=self.vib_tighten_max_steps,
                         fmax=eff_tight_fmax,
                         dR=self.dimer_dr,
@@ -3058,11 +3174,12 @@ class TorchSimEvaluator(UniversalEvaluator):
                     )
 
                     cand_b: list[int] = []
+                    cand_kicks: list[float] = []
                     cand_ts_atoms: list[Atoms] = []
                     cand_modes: list[torch.Tensor] = []
                     cand_e: list[float] = []
                     cand_dres: list[dict[str, Any]] = []
-                    for loc_i, orig_b in enumerate(tight_indices):
+                    for loc_i, (orig_b, kmag) in enumerate(zip(cand_orig_b, cand_kick_vals)):
                         d_res = tight_dimer.get(loc_i)
                         if d_res is None or bool(d_res.get("is_barrierless", False)):
                             continue
@@ -3080,6 +3197,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                             )
                             ts_new.calc = None
                             cand_b.append(orig_b)
+                            cand_kicks.append(kmag)
                             cand_ts_atoms.append(ts_new)
                             cand_modes.append(d_res["mode_vector"])
                             cand_e.append(float(d_res["ts_energy"]))
@@ -3098,12 +3216,17 @@ class TorchSimEvaluator(UniversalEvaluator):
                                 [results[b]["fs_atoms"] for b in cand_b],
                                 [is_sigs[b] for b in cand_b],
                                 [fs_sigs[b] for b in cand_b],
+                                curvatures=[d["curvature"] for d in cand_dres],
+                                disps_from_neb=[0.0 for _ in cand_b],
                             )
                             if self.verify_irc
                             else [{"irc_connected": True} for _ in cand_b]
                         )
-                        for orig_b, ts_new, mode_new, e_new, d_res, v_new, irc_new in zip(
+                        # Pick best candidate per reaction (preferring lowest-energy 1st-order saddle)
+                        best_per_b: dict[int, tuple[tuple, dict[str, Any]]] = {}
+                        for orig_b, kmag, ts_new, mode_new, e_new, d_res, v_new, irc_new in zip(
                             cand_b,
+                            cand_kicks,
                             cand_ts_atoms,
                             cand_modes,
                             cand_e,
@@ -3113,31 +3236,85 @@ class TorchSimEvaluator(UniversalEvaluator):
                         ):
                             if self.verify_irc and not bool(irc_new.get("irc_connected")):
                                 continue
-                            old_freqs = np.sort(
-                                np.asarray(vib_map[(orig_b, "ts")]["freqs_cm1"], dtype=np.float64)
-                            )
                             new_freqs = np.sort(
                                 np.asarray(v_new["freqs_cm1"], dtype=np.float64)
                             )
-                            old_sig = int(np.sum(old_freqs < -abs(self.vib_imag_tol_cm1)))
                             new_sig = int(np.sum(new_freqs < -abs(self.vib_imag_tol_cm1)))
-                            old_i2 = abs(float(old_freqs[1])) if len(old_freqs) >= 2 and old_freqs[1] < 0 else 0.0
-                            new_i2 = abs(float(new_freqs[1])) if len(new_freqs) >= 2 and new_freqs[1] < 0 else 0.0
-                            if new_sig < old_sig or (new_sig == old_sig and new_i2 < old_i2):
-                                results[orig_b]["ts_atoms"] = ts_new
-                                results[orig_b]["ts_energy"] = e_new
-                                results[orig_b]["mode_vector"] = mode_new
-                                vib_map[(orig_b, "ts")] = v_new
+                            is_1st = bool(
+                                len(new_freqs) >= 1
+                                and new_freqs[0] < -abs(self.vib_imag_tol_cm1)
+                                and new_sig == 1
+                            )
+                            if new_sig == 0:
+                                continue  # reject pure minimum
+                            new_i2 = (
+                                abs(float(new_freqs[1]))
+                                if len(new_freqs) >= 2 and new_freqs[1] < 0
+                                else 0.0
+                            )
+                            e_is_ref = float(results[orig_b]["neb_energies"][0])
+                            e_fs_ref = float(results[orig_b]["neb_energies"][-1])
+                            above_ep = e_new > max(e_is_ref, e_fs_ref)
+                            tier = (0 if above_ep else 2) + (0 if is_1st else 1)
+                            rank_key = (tier, new_sig, 0.0 if is_1st else round(new_i2, 1), e_new)
+                            if orig_b not in best_per_b or rank_key < best_per_b[orig_b][0]:
+                                best_per_b[orig_b] = (
+                                    rank_key,
+                                    {
+                                        "kmag": kmag,
+                                        "ts_new": ts_new,
+                                        "mode_new": mode_new,
+                                        "e_new": e_new,
+                                        "d_res": d_res,
+                                        "v_new": v_new,
+                                        "irc_new": irc_new,
+                                        "new_sig": new_sig,
+                                        "new_i2": new_i2,
+                                        "is_1st": is_1st,
+                                    },
+                                )
+
+                        for orig_b, (_, best) in best_per_b.items():
+                            old_freqs = np.sort(
+                                np.asarray(vib_map[(orig_b, "ts")]["freqs_cm1"], dtype=np.float64)
+                            )
+                            old_sig = int(np.sum(old_freqs < -abs(self.vib_imag_tol_cm1)))
+                            old_i2 = (
+                                abs(float(old_freqs[1]))
+                                if len(old_freqs) >= 2 and old_freqs[1] < 0
+                                else 0.0
+                            )
+                            improved = (
+                                best["is_1st"]
+                                or best["new_sig"] < old_sig
+                                or (best["new_sig"] == old_sig and best["new_i2"] < old_i2 - 1.0)
+                            )
+                            if improved:
+                                results[orig_b]["ts_atoms"] = best["ts_new"]
+                                results[orig_b]["ts_energy"] = best["e_new"]
+                                results[orig_b]["mode_vector"] = best["mode_new"]
+                                neb_e = results[orig_b].get("neb_energies")
+                                neb_imgs = results[orig_b].get("neb_images")
+                                if neb_e is not None and len(neb_e) >= 3:
+                                    pk = int(np.argmax(neb_e[1:-1])) + 1
+                                    neb_e[pk] = best["e_new"]
+                                    if neb_imgs is not None and len(neb_imgs) == len(neb_e):
+                                        neb_imgs[pk] = best["ts_new"].copy()
+                                vib_map[(orig_b, "ts")] = best["v_new"]
                                 val = results[orig_b]["ts_validation"]
-                                val["fmax"] = round(float(d_res["final_fmax"]), 5)
-                                val["curvature"] = round(float(d_res["curvature"]), 5)
+                                val["fmax"] = round(float(best["d_res"]["final_fmax"]), 5)
+                                val["curvature"] = round(float(best["d_res"]["curvature"]), 5)
                                 val["vib_tightened"] = True
+                                val["vib_kick_rescued"] = bool(best["kmag"] != 0.0)
                                 if self.verify_irc:
+                                    irc_new = best["irc_new"]
                                     val["irc_connected"] = irc_new.get("irc_connected")
                                     val["irc_converged"] = irc_new.get("irc_converged")
                                     val["irc_is_rmsd_A"] = irc_new.get("irc_is_rmsd_A")
                                     val["irc_fs_rmsd_A"] = irc_new.get("irc_fs_rmsd_A")
                                     val["irc_site_shifted"] = irc_new.get("irc_site_shifted")
+                                    if irc_new.get("irc_precise_rescued"):
+                                        val["irc_precise_rescued"] = True
 
         # Assemble rxn.thermo for every reaction and enforce 1st-order saddle check on TS
         for b, res in enumerate(results):
@@ -3196,6 +3373,416 @@ class TorchSimEvaluator(UniversalEvaluator):
                     val["is_verified"] = False
             else:
                 val["vib_checked"] = bool(is_bl and (v_is is not None or v_fs is not None))
+
+    def _run_cineb_dimer_fallback_batched(
+        self,
+        results: list[dict[str, Any]],
+        fb_indices: list[int],
+        is_sigs: list[Optional[tuple]],
+        fs_sigs: list[Optional[tuple]],
+    ) -> None:
+        """Fallback two-stage variable-spring CI-NEB -> primary & 2nd-peak L-BFGS Dimer."""
+        if not fb_indices:
+            return
+
+        is_list = [results[b]["is_atoms"].copy() for b in fb_indices]
+        fs_list = [results[b]["fs_atoms"].copy() for b in fb_indices]
+        n_fb = len(fb_indices)
+        n_images_per_band, path_lens = self._resolve_band_image_counts(is_list, fs_list)
+        n_per_band_list = [ni + 2 for ni in n_images_per_band]
+
+        bands = self._build_neb_bands(is_list, fs_list, n_images_per_band=n_images_per_band)
+        ep_energies: Optional[torch.Tensor] = None
+        if self.cache_neb_endpoints:
+            ep_energies = torch.zeros(
+                bands.n_systems, device=self._torch_device, dtype=self.dtype
+            )
+            s_cur = 0
+            for loc_i, orig_b in enumerate(fb_indices):
+                n_pb = n_per_band_list[loc_i]
+                ep_energies[s_cur] = float(results[orig_b]["neb_energies"][0])
+                ep_energies[s_cur + n_pb - 1] = float(results[orig_b]["neb_energies"][-1])
+                s_cur += n_pb
+            bands._system_extras[_CachedEndpointNEBModel.ENDPOINT_EXTRA_KEY] = ep_energies
+
+        model_scaler = self._resolve_fire2_model_scaler(bands)
+        eff_cineb_steps = (
+            min(self.cineb_fallback_max_steps, self.max_steps)
+            if self.max_steps < 20
+            else self.cineb_fallback_max_steps
+        )
+        eff_dimer_steps = (
+            min(self.dimer_max_steps, self.max_steps)
+            if self.max_steps < 20
+            else self.dimer_max_steps
+        )
+
+        neb_diag = run_fire2_neb(
+            bands,
+            self.model,
+            is_list,
+            n_images=n_images_per_band,
+            spring_constant=self.k,
+            climb=True,
+            fmax=self.fmax,
+            max_steps=eff_cineb_steps,
+            endpoint_energies=ep_energies,
+            cache_endpoints=self.cache_neb_endpoints,
+            max_model_scaler=model_scaler,
+            memory_scales_with=self.memory_scales_with,
+            cutoff=self.cutoff,
+            var_spring_range=self.var_spring_range,
+            barrierless_guard=self.barrierless_guard,
+            two_stage_regular_fmax=0.3,
+            fixed_climber=True,
+            fire2_kwargs={"maxstep": self.neb_maxstep},
+            return_diagnostics=True,
+        )
+
+        # Pack primary peak + optional 2nd local maximum into one batched L-BFGS Dimer call
+        cand_loc: list[int] = []
+        cand_peak_idx: list[int] = []
+        cand_is_2nd: list[bool] = []
+        pack_keys = (
+            "band_pos",
+            "band_energies",
+            "band_tangents",
+            "band_n_atoms",
+            "band_n_images",
+            "band_masses",
+            "band_Z",
+            "band_cells",
+            "band_pbc",
+            "band_sys_scalers",
+        )
+        packed_diag: dict[str, list[Any]] = {k: [] for k in pack_keys}
+        peak_override: dict[int, int] = {}
+
+        for loc_i in range(n_fb):
+            e_b = [float(x) for x in neb_diag["band_energies"][loc_i].detach().cpu().tolist()]
+            e_ref = max(e_b[0], e_b[-1])
+            n_pb = len(e_b)
+            peak1 = int(np.argmax(e_b[1:-1])) + 1
+            if e_b[peak1] <= e_ref + self.barrier_tol:
+                continue
+
+            peaks_for_band: list[tuple[int, bool]] = [(peak1, False)]
+            # Look for a distinct 2nd local maximum (e.g. bond-cleavage peak behind a diffusion peak)
+            sec_cands = [
+                (e_b[m], m)
+                for m in range(1, n_pb - 1)
+                if m != peak1
+                and e_b[m] > e_b[m - 1]
+                and e_b[m] > e_b[m + 1]
+                and e_b[m] > e_ref + 0.05
+            ]
+            if sec_cands:
+                sec_cands.sort(reverse=True)
+                peaks_for_band.append((sec_cands[0][1], True))
+
+            for pk_img, is_2nd in peaks_for_band:
+                c_id = len(cand_loc)
+                cand_loc.append(loc_i)
+                cand_peak_idx.append(pk_img)
+                cand_is_2nd.append(is_2nd)
+                for k in pack_keys:
+                    packed_diag[k].append(neb_diag[k][loc_i])
+                peak_override[c_id] = pk_img
+
+        if not cand_loc:
+            return
+
+        dimer_out = run_batched_improved_dimer(
+            packed_diag,
+            self.model,
+            [is_list[loc_i] for loc_i in cand_loc],
+            band_indices=list(range(len(cand_loc))),
+            peak_indices_override=peak_override,
+            translation_method="lbfgs",
+            max_steps=eff_dimer_steps,
+            fmax=self.fmax,
+            dR=self.dimer_dr,
+            max_rot=self.dimer_max_rot,
+            rot_f_tol=self.dimer_rot_f_tol,
+            maxstep=self.dimer_maxstep,
+            curvature_tol=self.curvature_tol,
+            barrier_tol=self.barrier_tol,
+            max_model_scaler=model_scaler,
+        )
+
+        # Verify all non-barrierless Dimer candidates via batched IRC
+        irc_cand_ids: list[int] = []
+        cand_ts_map: dict[int, Atoms] = {}
+        for c_id, loc_i in enumerate(cand_loc):
+            d_res = dimer_out.get(c_id)
+            if d_res is None or bool(d_res.get("is_barrierless", False)):
+                continue
+            ts_fr = is_list[loc_i].copy()
+            ts_fr.set_positions(d_res["ts_positions"].detach().cpu().numpy())
+            ts_fr.calc = None
+            cand_ts_map[c_id] = ts_fr
+            irc_cand_ids.append(c_id)
+
+        irc_map: dict[int, dict[str, Any]] = {}
+        if self.verify_irc and irc_cand_ids:
+            irc_res = self._verify_ts_irc_batched(
+                [cand_ts_map[c_id] for c_id in irc_cand_ids],
+                [dimer_out[c_id]["mode_vector"] for c_id in irc_cand_ids],
+                [float(dimer_out[c_id]["ts_energy"]) for c_id in irc_cand_ids],
+                [is_list[cand_loc[c_id]] for c_id in irc_cand_ids],
+                [fs_list[cand_loc[c_id]] for c_id in irc_cand_ids],
+                [is_sigs[fb_indices[cand_loc[c_id]]] for c_id in irc_cand_ids],
+                [fs_sigs[fb_indices[cand_loc[c_id]]] for c_id in irc_cand_ids],
+                curvatures=[dimer_out[c_id]["curvature"] for c_id in irc_cand_ids],
+                disps_from_neb=[dimer_out[c_id]["disp_from_neb_A"] for c_id in irc_cand_ids],
+            )
+            for c_id, r_irc in zip(irc_cand_ids, irc_res):
+                irc_map[c_id] = r_irc
+
+        # Select best candidate per band and update results if strictly improved
+        best_per_loc: dict[int, tuple[tuple, int]] = {}
+        for c_id in irc_cand_ids:
+            loc_i = cand_loc[c_id]
+            d_res = dimer_out[c_id]
+            fm = float(d_res["final_fmax"])
+            c_val = d_res["curvature"]
+            irc_info = irc_map.get(c_id, {})
+            irc_ok = True if not self.verify_irc else bool(irc_info.get("irc_connected"))
+
+            reasons: list[str] = []
+            if not bool(d_res["converged"]) or not math.isfinite(fm) or fm >= self.fmax:
+                reasons.append("force_not_converged")
+            if c_val is None or not math.isfinite(c_val) or c_val >= -self.curvature_tol:
+                reasons.append("curvature_not_negative")
+            if self.verify_irc and not irc_ok:
+                reasons.append("irc_not_connected")
+            is_ver = len(reasons) == 0
+            rank_key = (0 if is_ver else 1, len(reasons), float(d_res["ts_energy"]) if is_ver else fm)
+            if loc_i not in best_per_loc or rank_key < best_per_loc[loc_i][0]:
+                best_per_loc[loc_i] = (rank_key, c_id)
+
+        for loc_i, (_, best_cid) in best_per_loc.items():
+            orig_b = fb_indices[loc_i]
+            old_v = results[orig_b]["ts_validation"]
+            d_res = dimer_out[best_cid]
+            fm = float(d_res["final_fmax"])
+            c_val = d_res["curvature"]
+            irc_info = irc_map.get(best_cid, {})
+            irc_ok = True if not self.verify_irc else bool(irc_info.get("irc_connected"))
+
+            reasons: list[str] = []
+            if not bool(d_res["converged"]) or not math.isfinite(fm) or fm >= self.fmax:
+                reasons.append("force_not_converged")
+            if c_val is None or not math.isfinite(c_val) or c_val >= -self.curvature_tol:
+                reasons.append("curvature_not_negative")
+            if self.verify_irc and not irc_ok:
+                reasons.append("irc_not_connected")
+            is_ver = len(reasons) == 0
+
+            better = is_ver or (len(reasons) < len(old_v["failure_reasons"]))
+            if not better:
+                continue
+
+            # Unpack updated NEB frames/energies
+            template = is_list[loc_i]
+            na = len(template)
+            n_pb = n_per_band_list[loc_i]
+            pos_b = neb_diag["band_pos"][loc_i].detach().cpu().numpy().reshape(n_pb, na, 3)
+            e_b = [float(x) for x in neb_diag["band_energies"][loc_i].detach().cpu().tolist()]
+            frames_b: list[Atoms] = []
+            for m in range(n_pb):
+                fr = template.copy()
+                fr.set_positions(pos_b[m])
+                fr.calc = None
+                frames_b.append(fr)
+            pk_img = cand_peak_idx[best_cid]
+            ts_fr = cand_ts_map[best_cid]
+            frames_b[pk_img] = ts_fr.copy()
+            e_b[pk_img] = float(d_res["ts_energy"])
+
+            new_val = dict(old_v)
+            new_val.update(
+                {
+                    "status": "verified" if is_ver else ("failed" if (not math.isfinite(fm) or fm > 10.0) else "unverified"),
+                    "is_verified": is_ver,
+                    "method": "cineb_dimer_fallback",
+                    "converged": bool(d_res["converged"]),
+                    "fmax": round(fm, 5) if math.isfinite(fm) else None,
+                    "curvature": round(float(c_val), 5) if (c_val is not None and math.isfinite(c_val)) else None,
+                    "mode_alignment": round(float(d_res["mode_alignment"]), 4),
+                    "disp_from_neb_A": round(float(d_res["disp_from_neb_A"]), 4),
+                    "irc_connected": irc_info.get("irc_connected") if self.verify_irc else None,
+                    "irc_is_match": irc_info.get("irc_is_match"),
+                    "irc_fs_match": irc_info.get("irc_fs_match"),
+                    "irc_converged": irc_info.get("irc_converged"),
+                    "irc_fallback_used": irc_info.get("irc_fallback_used"),
+                    "irc_precise_rescued": irc_info.get("irc_precise_rescued"),
+                    "irc_e_is_side": irc_info.get("irc_e_is_side"),
+                    "irc_e_fs_side": irc_info.get("irc_e_fs_side"),
+                    "irc_is_rmsd_A": irc_info.get("irc_is_rmsd_A"),
+                    "irc_fs_rmsd_A": irc_info.get("irc_fs_rmsd_A"),
+                    "irc_site_shifted": irc_info.get("irc_site_shifted"),
+                    "cineb_fallback_used": True,
+                    "cineb_2nd_peak_used": bool(cand_is_2nd[best_cid]),
+                    "n_images": int(n_images_per_band[loc_i]),
+                    "path_len_3N_A": round(float(path_lens[loc_i]), 4),
+                    "failure_reasons": reasons,
+                }
+            )
+            results[orig_b] = {
+                "is_atoms": is_list[loc_i],
+                "fs_atoms": fs_list[loc_i],
+                "neb_images": frames_b,
+                "neb_energies": e_b,
+                "ts_atoms": ts_fr,
+                "ts_energy": float(d_res["ts_energy"]),
+                "mode_vector": d_res["mode_vector"],
+                "ts_validation": new_val,
+            }
+
+    def _extend_unconverged_ts_batched(
+        self,
+        results: list[dict[str, Any]],
+        is_sigs: list[Optional[tuple]],
+        fs_sigs: list[Optional[tuple]],
+    ) -> None:
+        """Extend IRC-connected, negative-curvature but force-unconverged TSs with L-BFGS Dimer."""
+        if not self.dimer_extend_unconverged or self.max_steps < 20:
+            return
+
+        ext_indices: list[int] = []
+        for b, res in enumerate(results):
+            val = res["ts_validation"]
+            reasons = val.get("failure_reasons", [])
+            if (
+                (not val["is_verified"])
+                and reasons == ["force_not_converged"]
+                and val.get("curvature") is not None
+                and float(val["curvature"]) < -self.curvature_tol
+                and (not self.verify_irc or bool(val.get("irc_connected")))
+            ):
+                ext_indices.append(b)
+
+        if not ext_indices:
+            return
+
+        triples = [
+            (results[b]["is_atoms"], results[b]["ts_atoms"], results[b]["fs_atoms"])
+            for b in ext_indices
+        ]
+        tri_e = [
+            (
+                float(results[b]["neb_energies"][0]),
+                max(
+                    float(results[b]["ts_energy"]),
+                    max(
+                        float(results[b]["neb_energies"][0]),
+                        float(results[b]["neb_energies"][-1]),
+                    )
+                    + 1.0,
+                ),
+                float(results[b]["neb_energies"][-1]),
+            )
+            for b in ext_indices
+        ]
+        tri_modes = [results[b]["mode_vector"] for b in ext_indices]
+        mini_diag = self._build_mini_dimer_diag(triples, tri_e, tri_modes)
+        eff_scaler = (
+            self.max_memory_scaler
+            if self.max_memory_scaler is not None
+            else self.last_max_memory_scaler
+        )
+        ext_out = run_batched_improved_dimer(
+            mini_diag,
+            self.model,
+            [results[b]["is_atoms"] for b in ext_indices],
+            band_indices=list(range(len(ext_indices))),
+            translation_method="lbfgs",
+            max_steps=self.dimer_extend_max_steps,
+            fmax=self.fmax,
+            dR=self.dimer_dr,
+            max_rot=self.dimer_max_rot,
+            rot_f_tol=self.dimer_rot_f_tol,
+            maxstep=self.dimer_maxstep,
+            curvature_tol=self.curvature_tol,
+            barrier_tol=self.barrier_tol,
+            max_model_scaler=eff_scaler,
+        )
+
+        cand_b: list[int] = []
+        cand_ts: list[Atoms] = []
+        cand_modes: list[torch.Tensor] = []
+        cand_e: list[float] = []
+        cand_dres: list[dict[str, Any]] = []
+        for loc_i, orig_b in enumerate(ext_indices):
+            d_res = ext_out.get(loc_i)
+            if d_res is None or bool(d_res.get("is_barrierless", False)):
+                continue
+            fm_new = float(d_res["final_fmax"])
+            c_new = d_res["curvature"]
+            if (
+                math.isfinite(fm_new)
+                and fm_new < self.fmax
+                and c_new is not None
+                and c_new < -self.curvature_tol
+            ):
+                ts_new = results[orig_b]["is_atoms"].copy()
+                ts_new.set_positions(d_res["ts_positions"].detach().cpu().numpy())
+                ts_new.calc = None
+                cand_b.append(orig_b)
+                cand_ts.append(ts_new)
+                cand_modes.append(d_res["mode_vector"])
+                cand_e.append(float(d_res["ts_energy"]))
+                cand_dres.append(d_res)
+
+        if not cand_b:
+            return
+
+        irc_list = (
+            self._verify_ts_irc_batched(
+                cand_ts,
+                cand_modes,
+                cand_e,
+                [results[b]["is_atoms"] for b in cand_b],
+                [results[b]["fs_atoms"] for b in cand_b],
+                [is_sigs[b] for b in cand_b],
+                [fs_sigs[b] for b in cand_b],
+                curvatures=[d["curvature"] for d in cand_dres],
+                disps_from_neb=[0.0 for _ in cand_b],
+            )
+            if self.verify_irc
+            else [{"irc_connected": True} for _ in cand_b]
+        )
+
+        for orig_b, ts_new, mode_new, e_new, d_res, irc_new in zip(
+            cand_b, cand_ts, cand_modes, cand_e, cand_dres, irc_list
+        ):
+            if self.verify_irc and not bool(irc_new.get("irc_connected")):
+                continue
+            results[orig_b]["ts_atoms"] = ts_new
+            results[orig_b]["ts_energy"] = e_new
+            results[orig_b]["mode_vector"] = mode_new
+            neb_e = results[orig_b].get("neb_energies")
+            neb_imgs = results[orig_b].get("neb_images")
+            if neb_e is not None and len(neb_e) >= 3:
+                pk = int(np.argmax(neb_e[1:-1])) + 1
+                neb_e[pk] = e_new
+                if neb_imgs is not None and len(neb_imgs) == len(neb_e):
+                    neb_imgs[pk] = ts_new.copy()
+            val = results[orig_b]["ts_validation"]
+            val["status"] = "verified"
+            val["is_verified"] = True
+            val["converged"] = True
+            val["fmax"] = round(float(d_res["final_fmax"]), 5)
+            val["curvature"] = round(float(d_res["curvature"]), 5)
+            val["dimer_lbfgs_extended"] = True
+            val["failure_reasons"] = []
+            if self.verify_irc:
+                val["irc_connected"] = irc_new.get("irc_connected")
+                val["irc_converged"] = irc_new.get("irc_converged")
+                val["irc_is_rmsd_A"] = irc_new.get("irc_is_rmsd_A")
+                val["irc_fs_rmsd_A"] = irc_new.get("irc_fs_rmsd_A")
+                val["irc_site_shifted"] = irc_new.get("irc_site_shifted")
 
     def _eval_reaction_batch(
         self, reactions: list[ElementaryReaction], **kwargs
@@ -3387,6 +3974,24 @@ class TorchSimEvaluator(UniversalEvaluator):
                     if better:
                         results[orig_b] = r_new
 
+        # 4.6 Extend IRC-connected, negative-curvature but force-unconverged TSs via L-BFGS Dimer
+        # BEFORE CI-NEB fallback so already-aligned ridges skip redundant CI-NEB runs
+        self._extend_unconverged_ts_batched(results, is_sigs, fs_sigs)
+
+        # 4.75 Two-stage variable-spring CI-NEB -> 1st/2nd-peak L-BFGS Dimer fallback
+        # for reactions with valid FS graphs that failed primary Regular NEB -> Dimer
+        if self.cineb_dimer_fallback and self.max_steps >= 20:
+            cineb_fb_indices = [
+                b
+                for b, res in enumerate(results)
+                if (not res["ts_validation"]["is_verified"])
+                and (res["ts_validation"].get("fs_graph_valid") is not False)
+            ]
+            if cineb_fb_indices:
+                self._run_cineb_dimer_fallback_batched(
+                    results, cineb_fb_indices, is_sigs, fs_sigs
+                )
+
         # 5. One automatic multi-azimuth (+ surface-snapped) endpoint regeneration round
         if self.regenerate_failed_endpoints and not reuse_states:
             failed_indices = [
@@ -3498,7 +4103,10 @@ class TorchSimEvaluator(UniversalEvaluator):
                                 rxn.is_atoms = r_new["is_atoms"].copy()
                                 rxn.is_graph = gr_new
 
-        # 6. Batched adsorbate vibrations, 1st-order saddle check, and local-slab thermodynamics
+        # 5.5 Extend IRC-connected, negative-curvature but force-unconverged TSs via L-BFGS Dimer
+        self._extend_unconverged_ts_batched(results, is_sigs, fs_sigs)
+
+        # 6. Batched adsorbate vibrations, v2-kick 1st-order saddle rescue, and local-slab thermo
         self._attach_vibrations_and_thermo_batched(results, is_sigs, fs_sigs)
 
         # 7. Write final verified/annotated results onto CARE reaction objects

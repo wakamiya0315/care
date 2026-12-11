@@ -954,7 +954,11 @@ def test_v4_defaults_and_auto_num_images_heterogeneous_batch():
     assert ev.num_images == "auto"
     assert ev.target_image_spacing == pytest.approx(0.8)
     assert ev.min_images == 7
-    assert ev.max_images == 11
+    assert ev.max_images == 15
+    assert ev.dimer_extend_unconverged is True
+    assert ev.cineb_dimer_fallback is True
+    assert ev.irc_precise_retry is True
+    assert ev.vib_kick_disp == pytest.approx(0.15)
     assert ev.var_spring_range == (0.5, 5.0)
     assert ev.regular_neb_max_steps == 60
     assert ev.dimer_max_steps == 150
@@ -1568,3 +1572,214 @@ def test_v5_higher_order_saddle_guard_and_barrierless_dense_check():
     assert "no_adsorbate_imaginary_mode" in v_min["failure_reasons"]
     assert v_min["status"] == "unverified"
     assert v_min["is_verified"] is False
+
+
+# ---------------------------------------------------------------------------
+# CARE v6: v2-kick 2nd-order saddle escape, L-BFGS Dimer extension,
+#          2-stage CI-NEB -> 1st/2nd-peak L-BFGS Dimer fallback, precise IRC
+# ---------------------------------------------------------------------------
+
+
+def test_v6_v2_kick_and_lbfgs_dimer_escapes_2nd_order_saddle():
+    """Symmetric 2nd-order saddle at (5,5,5) escapes via +/-v2 kick + L-BFGS Dimer to (5,4 or 6,5)."""
+
+    class SymmetricSecondOrderModel(ModelInterface):
+        """E = ((x-5)^2-1)^2 + 0.375*((y-5)^2-1)^2 + 4*(z-5)^2.
+
+        2nd-order saddle at (5,5,5) (E=1.375, kx=-4, ky=-1.5);
+        true 1st-order saddles at (5,4,5) and (5,6,5) (E=1.0, kx=-4, ky=+3.0, kz=+8.0).
+        """
+
+        def __init__(self):
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_stress = False
+            self._compute_forces = True
+            self._memory_scales_with = "n_atoms"
+
+        def forward(self, state: ts.SimState, **kwargs) -> dict[str, torch.Tensor]:
+            pos = state.positions.detach().clone().requires_grad_(True)
+            e_list = []
+            for s in range(state.n_systems):
+                p = pos[state.system_idx == s]
+                x, y, z = p[1, 0], p[1, 1], p[1, 2]
+                dx = x - 5.0
+                dy = y - 5.0
+                e = (dx * dx - 1.0) ** 2 + 0.375 * (dy * dy - 1.0) ** 2 + 4.0 * (z - 5.0) ** 2
+                e_list.append(e)
+            E = torch.stack(e_list)
+            F = -torch.autograd.grad(E.sum(), pos, create_graph=False)[0]
+            return {"energy": E.detach(), "forces": F.detach()}
+
+    surface = _make_test_slab()
+    surface.energy = 0.0
+    rxn = _make_neb_reaction(surface)
+    rxn.is_atoms = Atoms(
+        "CuH",
+        positions=[[0.0, 0.0, 0.0], [4.0, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    rxn.is_atoms.set_array("atom_tags", np.array([0, 1]))
+    rxn.fs_atoms = Atoms(
+        "CuH",
+        positions=[[0.0, 0.0, 0.0], [6.0, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    rxn.fs_atoms.set_array("atom_tags", np.array([0, 1]))
+
+    ev = TorchSimEvaluator(
+        model=SymmetricSecondOrderModel(),
+        autobatch=False,
+        num_images=5,
+        ts_method="neb_dimer",
+        verify_irc=False,
+        regenerate_failed_endpoints=False,
+        compute_vibrations=True,
+        vib_tighten_saddle=True,
+        vib_tighten_fmax=0.015,
+        vib_tighten_max_steps=120,
+        vib_kick_disp=0.15,
+        vib_imag_tol_cm1=50.0,
+    )
+    ev(rxn, reuse_states=True)
+    v = rxn.ts_validation
+    assert v["status"] == "verified"
+    assert v["is_verified"] is True
+    assert v["is_first_order_saddle"] is True
+    assert v["is_higher_order_saddle"] is False
+    assert v["n_significant_imag_ts"] == 1
+    assert v["vib_tightened"] is True
+    assert v["vib_kick_rescued"] is True
+    assert v["failure_reasons"] == []
+    # Escaped symmetry plane y=5 -> y=4 or y=6 (true 1st-order saddle with E=1.0)
+    assert rxn.ts_atoms.positions[1, 0] == pytest.approx(5.0, abs=0.02)
+    assert abs(rxn.ts_atoms.positions[1, 1] - 5.0) == pytest.approx(1.0, abs=0.02)
+    assert rxn.thermo["E_ts"] == pytest.approx(1.0, abs=0.02)
+
+
+def test_v6_lbfgs_dimer_extension_and_cineb_fallback():
+    """Verify L-BFGS Dimer extension rescues unconverged TS and CI-NEB fallback rescues failed paths."""
+
+    class DoubleWellModel(ModelInterface):
+        def __init__(self):
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_stress = False
+            self._compute_forces = True
+            self._memory_scales_with = "n_atoms"
+
+        def forward(self, state: ts.SimState, **kwargs) -> dict[str, torch.Tensor]:
+            pos = state.positions.detach().clone().requires_grad_(True)
+            e_list = []
+            for s in range(state.n_systems):
+                p = pos[state.system_idx == s]
+                x, y, z = p[1, 0], p[1, 1], p[1, 2]
+                dx = x - 5.0
+                e = (dx * dx - 1.0) ** 2 + 3.0 * (y - 5.0) ** 2 + 3.0 * (z - 5.0) ** 2
+                e_list.append(e)
+            E = torch.stack(e_list)
+            F = -torch.autograd.grad(E.sum(), pos, create_graph=False)[0]
+            return {"energy": E.detach(), "forces": F.detach()}
+
+    is_at = Atoms(
+        "CuH",
+        positions=[[0.0, 0.0, 0.0], [4.0, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    is_at.set_array("atom_tags", np.array([0, 1]))
+    fs_at = Atoms(
+        "CuH",
+        positions=[[0.0, 0.0, 0.0], [6.0, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    fs_at.set_array("atom_tags", np.array([0, 1]))
+
+    ev = TorchSimEvaluator(
+        model=DoubleWellModel(),
+        autobatch=False,
+        num_images=5,
+        fmax=0.05,
+        max_steps=80,
+        dimer_extend_unconverged=True,
+        dimer_extend_max_steps=80,
+        cineb_dimer_fallback=True,
+        cineb_fallback_max_steps=60,
+        verify_irc=True,
+        irc_precise_retry=True,
+    )
+
+    # 1. Force-unconverged but IRC-connected TS -> rescued by _extend_unconverged_ts_batched
+    ts_near = is_at.copy()
+    ts_near.positions[1] = [5.15, 5.12, 5.0]
+    mode_x = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.float64)
+    res_ext = [
+        {
+            "is_atoms": is_at.copy(),
+            "fs_atoms": fs_at.copy(),
+            "neb_images": [is_at.copy(), ts_near.copy(), fs_at.copy()],
+            "neb_energies": [0.0, 0.99, 0.0],
+            "ts_atoms": ts_near.copy(),
+            "ts_energy": 0.99,
+            "mode_vector": mode_x,
+            "ts_validation": {
+                "status": "unverified",
+                "is_verified": False,
+                "converged": False,
+                "fmax": 0.65,
+                "curvature": -3.8,
+                "irc_connected": True,
+                "fs_graph_valid": True,
+                "failure_reasons": ["force_not_converged"],
+            },
+        }
+    ]
+    ev._extend_unconverged_ts_batched(res_ext, [None], [None])
+    v_ext = res_ext[0]["ts_validation"]
+    assert v_ext["status"] == "verified"
+    assert v_ext["is_verified"] is True
+    assert v_ext["dimer_lbfgs_extended"] is True
+    assert v_ext["fmax"] < 0.05
+    assert v_ext["irc_connected"] is True
+    assert res_ext[0]["ts_atoms"].positions[1, 0] == pytest.approx(5.0, abs=0.02)
+
+    # 2. Failed path (irc_not_connected) -> rescued by _run_cineb_dimer_fallback_batched
+    res_fb = [
+        {
+            "is_atoms": is_at.copy(),
+            "fs_atoms": fs_at.copy(),
+            "neb_images": [is_at.copy(), is_at.copy(), fs_at.copy()],
+            "neb_energies": [0.0, 0.2, 0.0],
+            "ts_atoms": is_at.copy(),
+            "ts_energy": 0.2,
+            "mode_vector": mode_x,
+            "ts_validation": {
+                "status": "unverified",
+                "is_verified": False,
+                "converged": True,
+                "fmax": 0.04,
+                "curvature": -0.5,
+                "irc_connected": False,
+                "fs_graph_valid": True,
+                "failure_reasons": ["irc_not_connected"],
+            },
+        }
+    ]
+    ev._run_cineb_dimer_fallback_batched(res_fb, [0], [None], [None])
+    v_fb = res_fb[0]["ts_validation"]
+    assert v_fb["status"] == "verified"
+    assert v_fb["is_verified"] is True
+    assert v_fb["cineb_fallback_used"] is True
+    assert v_fb["irc_connected"] is True
+    assert v_fb["fmax"] < 0.05
+    assert res_fb[0]["ts_atoms"].positions[1, 0] == pytest.approx(5.0, abs=0.02)
+    assert res_fb[0]["ts_energy"] == pytest.approx(1.0, abs=0.02)

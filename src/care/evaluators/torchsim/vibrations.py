@@ -121,9 +121,11 @@ def hessian_from_fd_forces(
                     "n_ads": 0,
                     "n_dof": 0,
                     "delta_A": delta,
+                    "indices": [],
                     "hessian_asym_rel": 0.0,
                     "eigvals_eV_A2_amu": [],
                     "freqs_cm1": [],
+                    "imag_modes_cart": [],
                 }
             )
             continue
@@ -151,17 +153,30 @@ def hessian_from_fd_forces(
 
         H_sym = 0.5 * (H + H.T)
         D = H_sym * np.outer(inv_sqrt_m, inv_sqrt_m)
-        eigvals = np.linalg.eigvalsh(D)
+        eigvals, eigvecs = np.linalg.eigh(D)
         freqs_cm1 = np.sign(eigvals) * np.sqrt(np.abs(eigvals)) * HESSIAN_EIGVAL_TO_CM1
+
+        # Mass-unweighted normalized Cartesian mode vectors for imaginary modes (most negative first)
+        imag_modes_cart: list[np.ndarray] = []
+        for k in range(len(eigvals)):
+            if eigvals[k] >= 0.0 or len(imag_modes_cart) >= 3:
+                break
+            cart_vec = eigvecs[:, k] * inv_sqrt_m
+            norm = float(np.linalg.norm(cart_vec))
+            if norm > 1e-12:
+                cart_vec = cart_vec / norm
+            imag_modes_cart.append(cart_vec.reshape(len(sel), 3))
 
         outputs.append(
             {
                 "n_ads": len(sel),
                 "n_dof": n_dof,
                 "delta_A": delta,
+                "indices": sel,
                 "hessian_asym_rel": round(asym_rel, 6),
                 "eigvals_eV_A2_amu": [float(v) for v in eigvals],
                 "freqs_cm1": [round(float(f), 3) for f in freqs_cm1],
+                "imag_modes_cart": imag_modes_cart,
             }
         )
 
