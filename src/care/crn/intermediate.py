@@ -137,7 +137,7 @@ class MolecularSpecies(Intermediate):
     """Base class for physical molecules requiring graphs and atomic data."""
     __slots__ = (
         "_ase_molecule", "_rdkit_molecule", "_graph", "_formula",
-        "_electrons", "_mass", "_smiles", "_cyclic", "_closed_shell"
+        "_electrons", "_mass", "_smiles", "_cyclic", "_closed_shell", "vib"
     )
 
     def __init__(self, code: str, phase: str, molecule: Union[Atoms, Chem.rdchem.Mol] = None):
@@ -149,6 +149,10 @@ class MolecularSpecies(Intermediate):
         self._smiles = None
         self._cyclic = None
         self._closed_shell = None
+        # Finite-difference vibrations of the isolated species (lowest adsorbed
+        # configuration, or the relaxed gas molecule): see
+        # TorchSimEvaluator.compute_species_vibrations. None until computed.
+        self.vib = None
 
         if isinstance(molecule, Chem.rdchem.Mol):
             self._rdkit_molecule = molecule

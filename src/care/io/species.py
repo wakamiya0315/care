@@ -26,7 +26,8 @@ def intermediate_to_dict(inter: Intermediate) -> dict:
         "phase": inter.phase,
         "molecule": molecule_block,
         "ads_configs": serialize_complex_data(getattr(inter, 'ads_configs', {})),
-        "E": getattr(inter, 'E', None)
+        "E": getattr(inter, 'E', None),
+        "vib": getattr(inter, 'vib', None),
     }
 
 def intermediate_from_dict(data: dict) -> Intermediate:
@@ -48,5 +49,8 @@ def intermediate_from_dict(data: dict) -> Intermediate:
     if class_name in ("AdsorbedSpecies"):
         raw_ads = data.get("ads_configs", {})
         inter.ads_configs = deserialize_complex_data(raw_ads) if raw_ads else {}
+
+    if class_name in ("GasSpecies", "AdsorbedSpecies"):
+        inter.vib = data.get("vib", None)
         
     return inter

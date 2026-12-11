@@ -369,6 +369,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         regen_is_conformers: bool = True,
         regen_max_is_configs: int = 2,
         compute_vibrations: bool = True,
+        species_vibrations: bool = True,
         vib_states: str = "all",
         vib_delta: float = 0.005,
         vib_temperature: float = 298.15,
@@ -544,6 +545,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         self.regen_is_conformers = bool(regen_is_conformers)
         self.regen_max_is_configs = max(0, int(regen_max_is_configs))
         self.compute_vibrations = bool(compute_vibrations)
+        self.species_vibrations = bool(species_vibrations)
         self.vib_states = vib_states_norm
         self.vib_delta = float(vib_delta)
         self.vib_temperature = float(vib_temperature)
@@ -1594,6 +1596,8 @@ class TorchSimEvaluator(UniversalEvaluator):
 
         # 2. Batch evaluate all AdsorbedSpecies together
         if not ads_species:
+            if self.species_vibrations:
+                self.compute_species_vibrations(gas_species)
             return
 
         surfaces: list[Surface] = []
@@ -1699,6 +1703,58 @@ class TorchSimEvaluator(UniversalEvaluator):
                         "connectivity": False,
                     }
             inter.ads_configs = ads_config_dict
+
+        if self.species_vibrations:
+            self.compute_species_vibrations(gas_species + ads_species)
+
+    @_timed_stage("species_vib")
+    def compute_species_vibrations(self, intermediates: Sequence[Intermediate]) -> None:
+        """Finite-difference vibrations of isolated species, stored in ``species.vib``.
+
+        These frequencies define each species' own free energy G_i(T), which the
+        mechanism exporter needs so that every closed loop of the network obeys
+        sum(dG) = 0 (reaction-local ``rxn.thermo`` cannot guarantee this because
+        each reaction uses its own IS/FS configurations).
+
+        * Adsorbed species: adsorbate atoms (``atom_tags == 1``) of the lowest-energy
+          adsorption configuration, slab frozen -- the same harmonic adsorbate model
+          used for the reaction IS/FS/TS in ``rxn.thermo``.
+        * Gas species: all atoms of the relaxed molecule (3N modes; the near-zero
+          translational/rotational modes are dropped later when ideal-gas
+          thermochemistry is built).
+        """
+        jobs: list[tuple[Intermediate, Atoms, Optional[str], bool, list[int]]] = []
+        for inter in intermediates:
+            if isinstance(inter, AdsorbedSpecies):
+                if not inter.ads_configs:
+                    continue
+                key, conf = min(inter.ads_configs.items(), key=lambda kv: kv[1]["mu"])
+                at = conf["ase"]
+                jobs.append(
+                    (inter, at, str(key), bool(conf.get("connectivity", True)),
+                     get_adsorbate_vib_indices(at))
+                )
+            elif isinstance(inter, GasSpecies):
+                mol = inter.molecule
+                if mol is None or len(mol) == 0:
+                    continue
+                jobs.append((inter, mol, None, True, list(range(len(mol)))))
+        if not jobs:
+            return
+        vibs = self.compute_vibrations_batched(
+            [j[1] for j in jobs], indices_list=[j[4] for j in jobs]
+        )
+        for (inter, _at, key, intact, _idx), v in zip(jobs, vibs):
+            inter.vib = {
+                "phase": inter.phase,
+                "E_eV": float(inter.E) if inter.E is not None else None,
+                "config_key": key,
+                "intact": intact,
+                "n_atoms_displaced": int(v["n_ads"]),
+                "delta_A": float(v["delta_A"]),
+                "hessian_asym_rel": float(v["hessian_asym_rel"]),
+                "freqs_cm1": [float(f) for f in v["freqs_cm1"]],
+            }
 
     def _select_best_split_candidate(
         self,

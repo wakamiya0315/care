@@ -2128,3 +2128,40 @@ def test_stage_timings_recorded_and_nested():
     )
     ev_off(_make_neb_reaction(surface), reuse_states=True)
     assert ev_off.get_stage_timings() == {}
+
+
+def test_species_vibrations_attached_and_serialized():
+    """Isolated species get FD vibrations (gas: 3N modes, adsorbate: 3 N_ads modes)."""
+    from care.io.species import intermediate_from_dict, intermediate_to_dict
+
+    surface_ts = _make_test_slab()
+    gas_h2 = GasSpecies.from_smiles("[H][H]", phase="gas")
+    ads_h = AdsorbedSpecies.from_smiles("[H]", phase="ads")
+    ads_h.catalyst = surface_ts
+    ev = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        autobatch=False,
+        num_configs=1,
+        fmax=1e-2,
+        max_steps=40,
+    )
+    ev([gas_h2, ads_h])
+    assert gas_h2.vib is not None and len(gas_h2.vib["freqs_cm1"]) == 6
+    assert gas_h2.vib["phase"] == "gas" and gas_h2.vib["config_key"] is None
+    # H2 stretch is the only real high-frequency mode; the rest are ~0 (trans/rot)
+    assert max(gas_h2.vib["freqs_cm1"]) > 100.0
+    assert ads_h.vib is not None and len(ads_h.vib["freqs_cm1"]) == 3
+    assert ads_h.vib["config_key"] in ads_h.ads_configs
+    assert ads_h.vib["E_eV"] == pytest.approx(ads_h.E)
+    assert "species_vib" in "".join(ev.get_stage_timings())
+
+    for sp in (gas_h2, ads_h):
+        back = intermediate_from_dict(intermediate_to_dict(sp))
+        assert back.vib == sp.vib
+
+    ev_off = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(), autobatch=False, max_steps=5, species_vibrations=False
+    )
+    gas_co = GasSpecies.from_smiles("[C-]#[O+]", phase="gas")
+    ev_off(gas_co)
+    assert gas_co.vib is None
