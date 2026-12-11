@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from copy import deepcopy
 import functools
+import inspect
 import hashlib
 import json
 import math
@@ -280,18 +281,33 @@ def _tensor_stress_to_voigt(stress_3x3: np.ndarray) -> np.ndarray:
     )
 
 
-def _timed_stage(name: str):
+def _timed_stage(name: str, items_from: Optional[str] = None):
     """Decorate an evaluator method so its wall time is accumulated under ``name``.
 
     The stage name is nested under the currently open stages (e.g. a relaxation
     called from the bond-scan fallback is recorded as ``.../bond_scan/relax``).
-    If the first positional argument is a list, its length is added to ``items``.
+
+    ``items`` counts what the stage actually processed:
+
+    - ``items_from=None``: the length of the first positional argument, if it is a list;
+    - ``items_from="<arg name>"``: the length of that argument (e.g. ``fb_indices``
+      for rescue stages, whose first argument is the list of all results);
+    - ``items_from=""``: nothing here; the method reports the reactions it selects
+      itself through ``self._count_stage_items(n)``.
     """
 
     def deco(fn):
+        sig = inspect.signature(fn) if items_from else None
+
         @functools.wraps(fn)
         def wrapper(self, *args, **kwargs):
-            n_items = len(args[0]) if args and isinstance(args[0], list) else 0
+            if items_from is None:
+                n_items = len(args[0]) if args and isinstance(args[0], list) else 0
+            elif items_from:
+                value = sig.bind(self, *args, **kwargs).arguments.get(items_from)
+                n_items = len(value) if value is not None else 0
+            else:
+                n_items = 0
             with self._stage(name, n_items=n_items):
                 return fn(self, *args, **kwargs)
 
@@ -628,6 +644,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         self.record_stage_timings = bool(record_stage_timings)
         self.stage_timings: dict[str, dict[str, float]] = {}
         self._stage_stack: list[str] = []
+        self._stage_items: list[int] = []
         if self._disk_cache_enabled():
             self._load_disk_scaler_cache()
 
@@ -642,6 +659,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             yield
             return
         self._stage_stack.append(name)
+        self._stage_items.append(int(n_items))
         key = "/".join(self._stage_stack)
         self._sync_device()
         t0 = time.perf_counter()
@@ -654,8 +672,13 @@ class TorchSimEvaluator(UniversalEvaluator):
             )
             rec["seconds"] += time.perf_counter() - t0
             rec["calls"] += 1
-            rec["items"] += int(n_items)
+            rec["items"] += self._stage_items.pop()
             self._stage_stack.pop()
+
+    def _count_stage_items(self, n: int) -> None:
+        """Add ``n`` processed items to the innermost open stage."""
+        if self.record_stage_timings and self._stage_items:
+            self._stage_items[-1] += int(n)
 
     def get_stage_timings(self) -> dict[str, dict[str, float]]:
         """Return a copy of the accumulated stage timings, with exclusive (self) seconds.
@@ -2533,7 +2556,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             "band_sys_scalers": band_sys_scalers,
         }
 
-    @_timed_stage("barrierless_dense")
+    @_timed_stage("barrierless_dense", items_from="bl_indices")
     def _verify_barrierless_dense_batched(
         self,
         band_frames: list[list[Atoms]],
@@ -3206,7 +3229,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             )
         return outputs
 
-    @_timed_stage("v2_kick")
+    @_timed_stage("v2_kick", items_from="tight_indices")
     def _run_v2_kick_round_batched(
         self,
         results: list[dict[str, Any]],
@@ -3700,7 +3723,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             else:
                 val["vib_checked"] = bool(is_bl and (v_is is not None or v_fs is not None))
 
-    @_timed_stage("cineb_fallback")
+    @_timed_stage("cineb_fallback", items_from="fb_indices")
     def _run_cineb_dimer_fallback_batched(
         self,
         results: list[dict[str, Any]],
@@ -3969,7 +3992,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                 "_irc_fs_atoms": irc_info.get("_irc_fs_atoms"),
             }
 
-    @_timed_stage("dimer_extend")
+    @_timed_stage("dimer_extend", items_from="")
     def _extend_unconverged_ts_batched(
         self,
         results: list[dict[str, Any]],
@@ -3993,6 +4016,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             ):
                 ext_indices.append(b)
 
+        self._count_stage_items(len(ext_indices))
         if not ext_indices:
             return
 
@@ -4114,7 +4138,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                 val["irc_fs_rmsd_A"] = irc_new.get("irc_fs_rmsd_A")
                 val["irc_site_shifted"] = irc_new.get("irc_site_shifted")
 
-    @_timed_stage("bond_scan")
+    @_timed_stage("bond_scan", items_from="fb_indices")
     def _run_bond_scan_fallback_batched(
         self,
         results: list[dict[str, Any]],
@@ -4405,7 +4429,7 @@ class TorchSimEvaluator(UniversalEvaluator):
 
         return out_cands
 
-    @_timed_stage("irc_restart")
+    @_timed_stage("irc_restart", items_from="")
     def _run_irc_intermediate_restart_batched(
         self,
         results: list[dict[str, Any]],
@@ -4460,6 +4484,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             rs_is_sigs.append(is_sigs[b])
             rs_fs_sigs.append(fs_sigs[b])
 
+        self._count_stage_items(len(rs_orig_idx))
         if not rs_orig_idx:
             return
 
@@ -4484,7 +4509,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                 else:
                     rxn.fs_atoms = r_new["fs_atoms"].copy()
 
-    @_timed_stage("is_conformer_regen")
+    @_timed_stage("is_conformer_regen", items_from="")
     def _run_is_conformer_regen_batched(
         self,
         results: list[dict[str, Any]],
@@ -4552,6 +4577,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                     }
                 )
 
+        self._count_stage_items(len({job["orig_b"] for job in alt_jobs}))
         if not alt_jobs or not all_cands:
             return
 

@@ -2113,6 +2113,11 @@ def test_stage_timings_recorded_and_nested():
     assert child_sum <= top["seconds"] + 1e-6
     assert top["self_seconds"] == pytest.approx(top["seconds"] - child_sum, abs=1e-9)
     assert timings["reactions/ts_pipeline/neb"]["items"] == 1
+    # Rescue stages count the reactions they processed, not the full results list.
+    for stage in ("cineb_fallback", "bond_scan", "irc_restart", "is_conformer_regen"):
+        rec = timings.get(f"reactions/{stage}")
+        if rec is not None:
+            assert rec["items"] <= 1
 
     ev.reset_stage_timings()
     assert ev.get_stage_timings() == {}
@@ -2165,3 +2170,26 @@ def test_species_vibrations_attached_and_serialized():
     gas_co = GasSpecies.from_smiles("[C-]#[O+]", phase="gas")
     ev_off(gas_co)
     assert gas_co.vib is None
+
+
+def test_stage_items_from_named_argument_and_explicit_count():
+    """``items_from`` counts a named argument; ``""`` leaves counting to the method."""
+    from care.evaluators.torchsim.interface import _timed_stage
+
+    class _Probe(TorchSimEvaluator):
+        @_timed_stage("probe_named", items_from="fb_indices")
+        def named(self, results, fb_indices):
+            return None
+
+        @_timed_stage("probe_explicit", items_from="")
+        def explicit(self, results):
+            self._count_stage_items(2)
+
+    ev = _Probe(model=AnalyticalTorchSimModel(), autobatch=False)
+    ev.named([0] * 10, [3, 7])
+    ev.named([0] * 10, fb_indices=[1])
+    ev.explicit([0] * 10)
+    timings = ev.get_stage_timings()
+    assert timings["probe_named"]["items"] == 3
+    assert timings["probe_named"]["calls"] == 2
+    assert timings["probe_explicit"]["items"] == 2
