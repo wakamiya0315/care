@@ -8,8 +8,13 @@ standard AutoBatchers (``BinningAutoBatcher`` / ``InFlightAutoBatcher``).
 
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
 import math
 import os
+from pathlib import Path
+import threading
+import time
 from typing import Any, Optional, Union
 import warnings
 
@@ -35,6 +40,8 @@ from care.crn.utils.graph import (
     is_adsorbate_fragmented,
 )
 from care.evaluators import UniversalEvaluator
+from care.evaluators.torchsim.fire2_neb import run_fire2_neb
+from care.evaluators.torchsim.idpp import interpolate_idpp_batched, unwrap_fs_to_is
 
 try:
     import torch
@@ -177,6 +184,14 @@ def _parse_ts_optimizer(optimizer: Union[str, "Optimizer"]) -> "Optimizer":
     return mapping[key]
 
 
+def _parse_neb_optimizer(optimizer: Union[str, "Optimizer"]) -> Union[str, "Optimizer"]:
+    if isinstance(optimizer, str):
+        key = optimizer.strip().lower().replace("-", "_")
+        if key in {"fire2", "fire_2"}:
+            return "fire2"
+    return _parse_ts_optimizer(optimizer)
+
+
 def _extract_fixed_indices(atoms: Atoms) -> list[int]:
     """Return sorted unique FixAtoms indices from an ASE Atoms object."""
     fixed: set[int] = set()
@@ -265,17 +280,23 @@ class TorchSimEvaluator(UniversalEvaluator):
         autobatch: bool = True,
         max_memory_padding: float = 0.7,
         neb_optimizer: Optional[Union[str, "Optimizer"]] = "fire",
+        interpolation_method: str = "idpp",
         memory_scales_with: Optional[str] = None,
         cutoff: Optional[float] = None,
         max_memory_scaler: Optional[float] = None,
         memory_scaling_factor: float = 1.6,
         max_atoms_to_try: int = 500_000,
+        small_batch_atom_threshold: int = 256,
         oom_error_message: Optional[Union[str, Sequence[str]]] = None,
         steps_between_swaps: int = 5,
         neb_steps_between_swaps: int = 1,
         single_point: bool = False,
         cache_neb_endpoints: bool = True,
         cache_autobatcher: bool = True,
+        disk_cache_autobatcher: bool = True,
+        autobatcher_cache_path: Optional[Union[str, os.PathLike[str]]] = None,
+        idpp_fmax: float = 0.1,
+        idpp_steps: int = 100,
         num_workers: Optional[int] = None,
         adsorbate_domain: Optional[Sequence[str]] = None,
         surface_domain: Optional[Sequence[str]] = None,
@@ -299,9 +320,21 @@ class TorchSimEvaluator(UniversalEvaluator):
             raise ValueError(
                 f"max_memory_padding must be in (0, 1], got {max_memory_padding}."
             )
+        if small_batch_atom_threshold < 0:
+            raise ValueError(
+                f"small_batch_atom_threshold must be >= 0, got {small_batch_atom_threshold}."
+            )
+        if idpp_fmax <= 0:
+            raise ValueError(f"idpp_fmax must be positive, got {idpp_fmax}.")
+        if idpp_steps < 0:
+            raise ValueError(f"idpp_steps must be >= 0, got {idpp_steps}.")
 
         opt_str = optimizer.name if isinstance(optimizer, Optimizer) else str(optimizer)
-        super().__init__(optimizer=opt_str, **kwargs)
+        super().__init__(
+            optimizer=opt_str,
+            interpolation_method=interpolation_method,
+            **kwargs,
+        )
 
         self.model = model
         self._torch_device = (
@@ -314,7 +347,7 @@ class TorchSimEvaluator(UniversalEvaluator):
 
         self.ts_optimizer = _parse_ts_optimizer(optimizer)
         self.neb_optimizer = (
-            _parse_ts_optimizer(neb_optimizer) if neb_optimizer is not None else None
+            _parse_neb_optimizer(neb_optimizer) if neb_optimizer is not None else None
         )
         self.autobatch = bool(autobatch)
         self.max_memory_padding = float(max_memory_padding)
@@ -328,6 +361,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         self.max_memory_scaler = max_memory_scaler
         self.memory_scaling_factor = float(memory_scaling_factor)
         self.max_atoms_to_try = int(max_atoms_to_try)
+        self.small_batch_atom_threshold = int(small_batch_atom_threshold)
         self.oom_error_message = (
             DEFAULT_OOM_ERROR_MESSAGES if oom_error_message is None else oom_error_message
         )
@@ -336,6 +370,12 @@ class TorchSimEvaluator(UniversalEvaluator):
         self.single_point = bool(single_point)
         self.cache_neb_endpoints = bool(cache_neb_endpoints)
         self.cache_autobatcher = bool(cache_autobatcher)
+        self.disk_cache_autobatcher = bool(disk_cache_autobatcher)
+        self.autobatcher_cache_path = (
+            Path(autobatcher_cache_path) if autobatcher_cache_path is not None else None
+        )
+        self.idpp_fmax = float(idpp_fmax)
+        self.idpp_steps = int(idpp_steps)
         self.num_workers = (
             max(1, int(num_workers))
             if num_workers is not None
@@ -363,21 +403,30 @@ class TorchSimEvaluator(UniversalEvaluator):
         # Maps (op_kind, memory_scales_with, regime_key, padding, scale_factor)
         #   -> (cached_scaler, is_true_oom_bound)
         self._autobatcher_scaler_cache: dict[tuple, tuple[float, bool]] = {}
+        self._disk_cache_fingerprint: Optional[str] = None
+        if self._disk_cache_enabled():
+            self._load_disk_scaler_cache()
 
-    def clear_autobatcher_cache(self) -> None:
-        """Clear cached AutoBatcher OOM-probe memory limits."""
+    def clear_autobatcher_cache(self, *, clear_disk: bool = False) -> None:
+        """Clear cached AutoBatcher OOM-probe memory limits (and optionally disk entry)."""
         self._autobatcher_scaler_cache.clear()
+        if clear_disk and self._disk_cache_enabled():
+            self._delete_disk_scaler_cache_entry()
 
     def __repr__(self) -> str:
-        neb_opt_name = (
-            self.neb_optimizer.name
-            if self.neb_optimizer is not None
-            else self._resolve_ts_optimizer().name
-        )
+        if self.neb_optimizer is not None:
+            neb_opt_name = (
+                self.neb_optimizer
+                if isinstance(self.neb_optimizer, str)
+                else self.neb_optimizer.name
+            )
+        else:
+            neb_opt_name = self._resolve_ts_optimizer().name
         return (
             f"TorchSimEvaluator({self.model.__class__.__name__}, "
             f"optimizer={self._resolve_ts_optimizer().name}, "
             f"neb_optimizer={neb_opt_name}, "
+            f"interpolation_method={self.interpolation_method}, "
             f"autobatch={self.autobatch}, "
             f"max_memory_padding={self.max_memory_padding}, "
             f"device={self.device})"
@@ -399,19 +448,226 @@ class TorchSimEvaluator(UniversalEvaluator):
         except ValueError:
             return self.ts_optimizer
 
-    def _resolve_neb_optimizer(self) -> "Optimizer":
+    def _resolve_neb_optimizer(self) -> Union[str, "Optimizer"]:
         if self.neb_optimizer is not None:
             opt = self.neb_optimizer
         else:
             opt = self._resolve_ts_optimizer()
+        if opt == "fire2":
+            return "fire2"
         if opt not in {Optimizer.fire, Optimizer.gradient_descent}:
+            opt_name = opt.name if isinstance(opt, Optimizer) else str(opt)
             warnings.warn(
-                f"TorchSim NEB supports only FIRE and gradient_descent (got '{opt.name}'); "
+                f"TorchSim NEB supports FIRE, FIRE2, and gradient_descent (got '{opt_name}'); "
                 "using FIRE for NEB.",
                 stacklevel=3,
             )
             return Optimizer.fire
         return opt
+
+    def _should_skip_small_batch_probe(
+        self,
+        total_atoms: Optional[int],
+        *,
+        scaler_override: Optional[float] = None,
+    ) -> bool:
+        """Return True when an uncached tiny batch can run directly without OOM probing."""
+        return (
+            scaler_override is None
+            and self.max_memory_scaler is None
+            and self.small_batch_atom_threshold > 0
+            and total_atoms is not None
+            and total_atoms <= self.small_batch_atom_threshold
+        )
+
+    def _disk_cache_enabled(self) -> bool:
+        if not (self.cache_autobatcher and self.disk_cache_autobatcher):
+            return False
+        # Auto-persist on CUDA; on CPU only use disk cache if caller provided a path.
+        return self._torch_device.type == "cuda" or self.autobatcher_cache_path is not None
+
+    def _resolve_disk_cache_path(self) -> Path:
+        if self.autobatcher_cache_path is not None:
+            return self.autobatcher_cache_path
+        env_path = os.environ.get("CARE_TORCHSIM_CACHE_PATH")
+        if env_path:
+            return Path(env_path)
+        return Path.home() / ".cache" / "care" / "torchsim_autobatcher_cache.json"
+
+    def _get_disk_cache_fingerprint(self) -> str:
+        if self._disk_cache_fingerprint is not None:
+            return self._disk_cache_fingerprint
+        gpu_name = "cpu"
+        gpu_vram_mb = 0
+        if self._torch_device.type == "cuda" and torch.cuda.is_available():
+            dev_idx = (
+                self._torch_device.index
+                if self._torch_device.index is not None
+                else torch.cuda.current_device()
+            )
+            props = torch.cuda.get_device_properties(dev_idx)
+            gpu_name = str(props.name)
+            gpu_vram_mb = int(props.total_memory // (1024 * 1024))
+
+        def _count_params(obj: Any) -> int:
+            if isinstance(obj, torch.nn.Module):
+                return sum(int(p.numel()) for p in obj.parameters())
+            return 0
+
+        inner_model = getattr(self.model, "model", None)
+        n_params = _count_params(self.model)
+        if n_params == 0 and inner_model is not None:
+            n_params = _count_params(inner_model)
+
+        scalar_attrs: dict[str, Any] = {}
+        for attr in (
+            "modal",
+            "enable_flash",
+            "use_cueq",
+            "cutoff",
+            "compute_forces",
+            "compute_stress",
+            "memory_scales_with",
+            "model_type",
+            "name",
+        ):
+            val = getattr(self.model, attr, None)
+            if val is None and inner_model is not None:
+                val = getattr(inner_model, attr, None)
+            if isinstance(val, (str, int, float, bool)):
+                scalar_attrs[attr] = val
+
+        payload = {
+            "schema": 1,
+            "device_type": self._torch_device.type,
+            "gpu_name": gpu_name,
+            "gpu_vram_mb": gpu_vram_mb,
+            "dtype": str(self.dtype),
+            "model_cls": f"{type(self.model).__module__}.{type(self.model).__qualname__}",
+            "inner_cls": (
+                f"{type(inner_model).__module__}.{type(inner_model).__qualname__}"
+                if inner_model is not None
+                else None
+            ),
+            "model_n_params": n_params,
+            "model_attrs": scalar_attrs,
+            "torch_version": getattr(torch, "__version__", ""),
+            "torch_sim_version": getattr(ts, "__version__", ""),
+        }
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:24]
+        self._disk_cache_fingerprint = digest
+        return digest
+
+    @staticmethod
+    def _serialize_cache_key(key: tuple) -> str:
+        op_kind, scales_with, regime_key, padding, scale_factor = key
+        op_json = list(op_kind) if isinstance(op_kind, tuple) else op_kind
+        return json.dumps([op_json, scales_with, regime_key, padding, scale_factor])
+
+    @staticmethod
+    def _deserialize_cache_key(raw: str) -> Optional[tuple]:
+        try:
+            items = json.loads(raw)
+            if not isinstance(items, list) or len(items) != 5:
+                return None
+            op_raw, scales_with, regime_key, padding, scale_factor = items
+            op_kind = tuple(op_raw) if isinstance(op_raw, list) else op_raw
+            return (
+                op_kind,
+                str(scales_with),
+                int(regime_key),
+                float(padding),
+                float(scale_factor),
+            )
+        except Exception:
+            return None
+
+    def _load_disk_scaler_cache(self) -> None:
+        cache_path = self._resolve_disk_cache_path()
+        if not cache_path.exists():
+            return
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        entries = data.get("fingerprints", {}).get(self._get_disk_cache_fingerprint(), {})
+        if not isinstance(entries, dict):
+            return
+        for raw_key, val in entries.items():
+            key = self._deserialize_cache_key(raw_key)
+            if key is None or not isinstance(val, dict):
+                continue
+            scaler = val.get("scaler")
+            is_oom = val.get("is_true_oom")
+            if isinstance(scaler, (int, float)) and scaler > 0 and isinstance(is_oom, bool):
+                self._autobatcher_scaler_cache[key] = (float(scaler), is_oom)
+
+    def _save_disk_scaler_cache(self) -> None:
+        if not self._disk_cache_enabled() or not self._autobatcher_scaler_cache:
+            return
+        cache_path = self._resolve_disk_cache_path()
+        fp = self._get_disk_cache_fingerprint()
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            data: dict[str, Any] = {"schema": 1, "fingerprints": {}}
+            if cache_path.exists():
+                try:
+                    loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("fingerprints"), dict):
+                        data = loaded
+                except Exception:
+                    pass
+            fp_entries = data["fingerprints"].setdefault(fp, {})
+            if not isinstance(fp_entries, dict):
+                fp_entries = {}
+                data["fingerprints"][fp] = fp_entries
+            now_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            for key, (scaler, is_oom) in self._autobatcher_scaler_cache.items():
+                raw_key = self._serialize_cache_key(key)
+                prev = fp_entries.get(raw_key)
+                if (
+                    not isinstance(prev, dict)
+                    or is_oom
+                    or not prev.get("is_true_oom", False)
+                    or scaler > float(prev.get("scaler", 0.0))
+                ):
+                    fp_entries[raw_key] = {
+                        "scaler": float(scaler),
+                        "is_true_oom": bool(is_oom),
+                        "updated_utc": now_utc,
+                    }
+            tmp_path = cache_path.with_name(
+                f".{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            tmp_path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp_path, cache_path)
+        except Exception:
+            # Never fail a calculation because a cache directory is read-only or unavailable.
+            pass
+
+    def _delete_disk_scaler_cache_entry(self) -> None:
+        cache_path = self._resolve_disk_cache_path()
+        if not cache_path.exists():
+            return
+        fp = self._get_disk_cache_fingerprint()
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("fingerprints"), dict):
+                return
+            if fp not in data["fingerprints"]:
+                return
+            del data["fingerprints"][fp]
+            tmp_path = cache_path.with_name(
+                f".{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            tmp_path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp_path, cache_path)
+        except Exception:
+            pass
 
     def _can_use_autobatcher(
         self, n_groups: int, scaler_override: Optional[float] = None
@@ -584,6 +840,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         prev = self._autobatcher_scaler_cache.get(key)
         if prev is None or is_true_oom or estimated_scaler > prev[0]:
             self._autobatcher_scaler_cache[key] = (float(estimated_scaler), bool(is_true_oom))
+            self._save_disk_scaler_cache()
 
     def _atoms_to_graphs_parallel(
         self,
@@ -617,6 +874,8 @@ class TorchSimEvaluator(UniversalEvaluator):
     ) -> Union["BinningAutoBatcher", bool]:
         if not self._can_use_autobatcher(n_systems, scaler_override=scaler_override):
             return False
+        if self._should_skip_small_batch_probe(total_atoms, scaler_override=scaler_override):
+            return False
         return BinningAutoBatcher(
             model=model or self.model,
             memory_scales_with=self.memory_scales_with,
@@ -639,6 +898,8 @@ class TorchSimEvaluator(UniversalEvaluator):
         total_atoms: Optional[int] = None,
     ) -> Union["InFlightAutoBatcher", bool]:
         if not self._can_use_autobatcher(n_groups, scaler_override=scaler_override):
+            return False
+        if self._should_skip_small_batch_probe(total_atoms, scaler_override=scaler_override):
             return False
         return InFlightAutoBatcher(
             model=model or self.model,
@@ -704,6 +965,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                 and self.autobatch
                 and len(bucket_atoms) > 1
                 and self._torch_device.type == "cuda"
+                and not self._should_skip_small_batch_probe(state.n_atoms)
             )
             cached_scaler: Optional[float] = None
             regime_key = 0
@@ -857,6 +1119,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                     and self.autobatch
                     and len(bucket_atoms) > 1
                     and self._torch_device.type == "cuda"
+                    and not self._should_skip_small_batch_probe(state.n_atoms)
                 )
                 cached_scaler: Optional[float] = None
                 regime_key = 0
@@ -1242,6 +1505,107 @@ class TorchSimEvaluator(UniversalEvaluator):
     def _eval_reaction(self, reaction: ElementaryReaction, **kwargs) -> None:
         self._eval_reaction_batch([reaction], **kwargs)
 
+    def _build_neb_bands(
+        self, is_list: list[Atoms], fs_list: list[Atoms]
+    ) -> "ts.SimState":
+        """Build batched NEB ``SimState`` using linear, batched GPU/CPU IDPP, or ASE fallback."""
+        method = str(self.interpolation_method).strip().lower()
+        n_bands = len(is_list)
+        n_per_band = self.num_images + 2
+
+        if method in {"linear", "idpp"}:
+            initial_state = self._atoms_list_to_state(is_list, include_constraints=True)
+            final_state = self._atoms_list_to_state(fs_list, include_constraints=True)
+            bands = interpolate_path(initial_state, final_state, self.num_images)
+            if method == "idpp":
+                bands = interpolate_idpp_batched(
+                    bands,
+                    is_list,
+                    self.num_images,
+                    fmax=self.idpp_fmax,
+                    steps=self.idpp_steps,
+                )
+            return bands
+
+        all_band_atoms: list[Atoms] = []
+        for is_at, fs_at in zip(is_list, fs_list):
+            imgs = (
+                [is_at.copy()]
+                + [is_at.copy() for _ in range(self.num_images)]
+                + [fs_at.copy()]
+            )
+            neb_interp = NEB(imgs)
+            neb_interp.interpolate(
+                method=self.interpolation_method, mic=True, apply_constraint=True
+            )
+            all_band_atoms.extend(imgs)
+
+        bands = self._atoms_list_to_state(all_band_atoms, include_constraints=True)
+        bands.group_idx = torch.arange(
+            n_bands, device=self._torch_device, dtype=torch.long
+        ).repeat_interleave(n_per_band)
+        return bands
+
+    def _resolve_fire2_model_scaler(
+        self, bands: "ts.SimState", *, n_per_band: int
+    ) -> Optional[float]:
+        """Resolve a VRAM-safe per-chunk model scaler for ``neb_optimizer='fire2'``."""
+        if self.max_memory_scaler is not None:
+            return float(self.max_memory_scaler)
+        if not self.autobatch or self._torch_device.type != "cuda":
+            return None
+
+        n_systems = bands.n_systems
+        is_endpoint = torch.ones(n_systems, dtype=torch.bool, device=bands.device)
+        if n_systems > 2:
+            g = bands.group_idx
+            is_endpoint[1:-1] = (g[1:-1] != g[:-2]) | (g[1:-1] != g[2:])
+        movable_mask = (~is_endpoint) if self.cache_neb_endpoints else torch.ones_like(is_endpoint)
+        mov_indices = torch.nonzero(movable_mask, as_tuple=False).reshape(-1)
+        if int(mov_indices.numel()) <= 1:
+            return None
+
+        mov_state = bands[mov_indices]
+        mov_state.group_idx = None
+        if self._should_skip_small_batch_probe(mov_state.n_atoms):
+            return None
+
+        regime_key, max_g_scaler, total_sc, max_g_atoms = (
+            self._compute_batch_scaler_stats(mov_state)
+        )
+        cached = self._lookup_cached_scaler(
+            op_kind="model",
+            regime_key=regime_key,
+            max_group_scaler=max_g_scaler,
+            total_scaler=total_sc,
+        )
+        if cached is not None:
+            return cached
+
+        eff_max_atoms = self._effective_max_atoms_to_try(mov_state.n_atoms)
+        probe_batcher = BinningAutoBatcher(
+            model=self.model,
+            memory_scales_with=self.memory_scales_with,
+            cutoff=self.cutoff,
+            max_memory_scaler=None,
+            max_atoms_to_try=eff_max_atoms,
+            memory_scaling_factor=self.memory_scaling_factor,
+            max_memory_padding=self.max_memory_padding,
+            oom_error_message=self.oom_error_message,
+        )
+        probe_batcher.load_states(mov_state)
+        estimated = probe_batcher.max_memory_scaler
+        self.last_max_memory_scaler = estimated
+        self._store_cached_scaler(
+            op_kind="model",
+            regime_key=regime_key,
+            estimated_scaler=estimated,
+            effective_max_atoms=eff_max_atoms,
+            max_group_atoms=max_g_atoms,
+            max_group_scaler=max_g_scaler,
+        )
+        return float(estimated) if estimated is not None else None
+
     def _eval_reaction_batch(
         self, reactions: list[ElementaryReaction], **kwargs
     ) -> None:
@@ -1278,7 +1642,9 @@ class TorchSimEvaluator(UniversalEvaluator):
         if not ready_rxns:
             return
 
-        # Align fixed atoms under MIC so float32 wrapping never causes mismatch
+        # Unwrap ALL atoms of fs_atoms to MIC-closest image of is_atoms so non-MIC
+        # NEB spring forces never see spurious periodic jumps, then snap fixed atoms
+        # bit-exactly to avoid float32 wrapping discrepancies.
         is_list: list[Atoms] = []
         fs_list: list[Atoms] = []
         valid_rxns: list[ElementaryReaction] = []
@@ -1286,7 +1652,8 @@ class TorchSimEvaluator(UniversalEvaluator):
             if rxn.is_atoms is None or rxn.fs_atoms is None:
                 continue
             is_copy = rxn.is_atoms.copy()
-            fs_aligned = _align_fixed_atoms_mic(is_copy, rxn.fs_atoms)
+            fs_unwrapped = unwrap_fs_to_is(is_copy, rxn.fs_atoms)
+            fs_aligned = _align_fixed_atoms_mic(is_copy, fs_unwrapped)
             is_list.append(is_copy)
             fs_list.append(fs_aligned)
             valid_rxns.append(rxn)
@@ -1294,38 +1661,30 @@ class TorchSimEvaluator(UniversalEvaluator):
         if not valid_rxns:
             return
 
+        if not (math.isfinite(self.k) and self.k >= 0):
+            raise ValueError(f"k must be finite and >= 0, got {self.k}")
+        if not (math.isfinite(self.fmax) and self.fmax > 0):
+            raise ValueError(f"fmax must be finite and positive, got {self.fmax}")
+        if self.num_images < 1:
+            raise ValueError(f"num_images must be >= 1, got {self.num_images}")
+
         n_per_band = self.num_images + 2
         n_bands = len(valid_rxns)
 
         # 3. Single-point NEB path evaluation when max_steps == 0 or single_point=True
         if self.single_point or self.max_steps <= 0:
+            bands = self._build_neb_bands(is_list, fs_list)
+            positions_np = bands.positions.detach().cpu().numpy()
             all_band_atoms: list[Atoms] = []
-            if self.interpolation_method == "linear":
-                initial_state = self._atoms_list_to_state(is_list, include_constraints=True)
-                final_state = self._atoms_list_to_state(fs_list, include_constraints=True)
-                bands = interpolate_path(initial_state, final_state, self.num_images)
-                positions_np = bands.positions.detach().cpu().numpy()
-                atom_offset = 0
-                for rxn_idx in range(n_bands):
-                    template = is_list[rxn_idx]
-                    n_atoms = len(template)
-                    for _ in range(n_per_band):
-                        frame = template.copy()
-                        frame.set_positions(positions_np[atom_offset : atom_offset + n_atoms])
-                        all_band_atoms.append(frame)
-                        atom_offset += n_atoms
-            else:
-                for is_at, fs_at in zip(is_list, fs_list):
-                    imgs = (
-                        [is_at.copy()]
-                        + [is_at.copy() for _ in range(self.num_images)]
-                        + [fs_at.copy()]
-                    )
-                    neb_interp = NEB(imgs)
-                    neb_interp.interpolate(
-                        method=self.interpolation_method, mic=True, apply_constraint=True
-                    )
-                    all_band_atoms.extend(imgs)
+            atom_offset = 0
+            for rxn_idx in range(n_bands):
+                template = is_list[rxn_idx]
+                n_atoms = len(template)
+                for _ in range(n_per_band):
+                    frame = template.copy()
+                    frame.set_positions(positions_np[atom_offset : atom_offset + n_atoms])
+                    all_band_atoms.append(frame)
+                    atom_offset += n_atoms
 
             sp_results = self._run_static_batch(
                 all_band_atoms, attach_calculator=not self.del_traj
@@ -1357,40 +1716,13 @@ class TorchSimEvaluator(UniversalEvaluator):
         eff_swaps = max(1, min(self.neb_steps_between_swaps, self.max_steps))
         total_band_atoms = sum(len(a) for a in is_list) * n_per_band
 
-        if not (math.isfinite(self.k) and self.k >= 0):
-            raise ValueError(f"k must be finite and >= 0, got {self.k}")
-        if not (math.isfinite(self.fmax) and self.fmax > 0):
-            raise ValueError(f"fmax must be finite and positive, got {self.fmax}")
-        if self.num_images < 1:
-            raise ValueError(f"num_images must be >= 1, got {self.num_images}")
+        bands = self._build_neb_bands(is_list, fs_list)
 
-        if self.interpolation_method == "linear":
-            initial_state = self._atoms_list_to_state(is_list, include_constraints=True)
-            final_state = self._atoms_list_to_state(fs_list, include_constraints=True)
-            bands = interpolate_path(initial_state, final_state, self.num_images)
-        else:
-            all_band_atoms = []
-            for is_at, fs_at in zip(is_list, fs_list):
-                imgs = (
-                    [is_at.copy()]
-                    + [is_at.copy() for _ in range(self.num_images)]
-                    + [fs_at.copy()]
-                )
-                neb_interp = NEB(imgs)
-                neb_interp.interpolate(
-                    method=self.interpolation_method, mic=True, apply_constraint=True
-                )
-                all_band_atoms.extend(imgs)
-
-            bands = self._atoms_list_to_state(all_band_atoms, include_constraints=True)
-            bands.group_idx = torch.arange(
-                n_bands, device=self._torch_device, dtype=torch.long
-            ).repeat_interleave(n_per_band)
-
+        ep_energies: Optional[torch.Tensor] = None
         if self.cache_neb_endpoints:
             # Evaluate frozen IS/FS endpoints once in a single batched pass and
             # attach their energies as a per-system extra so step 0, OOM probes,
-            # and all FIRE steps evaluate only the movable images.
+            # and all NEB steps evaluate only the movable images.
             ep_results = self._run_static_batch(
                 is_list + fs_list, attach_calculator=False
             )
@@ -1410,72 +1742,101 @@ class TorchSimEvaluator(UniversalEvaluator):
             ep_energies[0::n_per_band] = is_energies
             ep_energies[n_per_band - 1 :: n_per_band] = fs_energies
             bands._system_extras[_CachedEndpointNEBModel.ENDPOINT_EXTRA_KEY] = ep_energies
-            neb_model: ModelInterface = _CachedEndpointNEBModel(
-                self.model, spring_constant=self.k, climb=self.climb
+
+        if neb_opt == "fire2":
+            fire2_kw = dict(neb_opt_kw)
+            two_stage_reg = fire2_kw.pop("two_stage_regular_fmax", None)
+            fixed_climber = bool(fire2_kw.pop("fixed_climber", two_stage_reg is not None))
+            model_scaler = self._resolve_fire2_model_scaler(bands, n_per_band=n_per_band)
+            final_pos, final_e = run_fire2_neb(
+                bands,
+                self.model,
+                is_list,
+                n_images=self.num_images,
+                spring_constant=self.k,
+                climb=self.climb,
+                fmax=self.fmax,
+                max_steps=self.max_steps,
+                endpoint_energies=ep_energies,
+                cache_endpoints=self.cache_neb_endpoints,
+                max_model_scaler=model_scaler,
+                memory_scales_with=self.memory_scales_with,
+                cutoff=self.cutoff,
+                two_stage_regular_fmax=two_stage_reg,
+                fixed_climber=fixed_climber,
+                fire2_kwargs=fire2_kw,
             )
-            neb_op_kind: Any = ("neb_cached", self.num_images)
+            positions_np = final_pos.detach().cpu().numpy()
+            energies_np = final_e.detach().cpu().numpy().reshape(-1)
         else:
-            neb_model = _NEBModel(
-                self.model, spring_constant=self.k, climb=self.climb
-            )
-            neb_op_kind = ("neb_std", self.num_images)
+            if self.cache_neb_endpoints:
+                neb_model: ModelInterface = _CachedEndpointNEBModel(
+                    self.model, spring_constant=self.k, climb=self.climb
+                )
+                neb_op_kind: Any = ("neb_cached", self.num_images)
+            else:
+                neb_model = _NEBModel(
+                    self.model, spring_constant=self.k, climb=self.climb
+                )
+                neb_op_kind = ("neb_std", self.num_images)
 
-        eff_max_atoms = self._effective_max_atoms_to_try(total_band_atoms)
-        use_cache = (
-            self.max_memory_scaler is None
-            and self.autobatch
-            and n_bands > 1
-            and self._torch_device.type == "cuda"
-        )
-        cached_scaler: Optional[float] = None
-        regime_key = 0
-        max_g_scaler = 0.0
-        max_g_atoms = 0
-        if use_cache:
-            regime_key, max_g_scaler, total_sc, max_g_atoms = (
-                self._compute_batch_scaler_stats(bands, group_size=n_per_band)
+            eff_max_atoms = self._effective_max_atoms_to_try(total_band_atoms)
+            use_cache = (
+                self.max_memory_scaler is None
+                and self.autobatch
+                and n_bands > 1
+                and self._torch_device.type == "cuda"
+                and not self._should_skip_small_batch_probe(total_band_atoms)
             )
-            cached_scaler = self._lookup_cached_scaler(
-                op_kind=neb_op_kind,
-                regime_key=regime_key,
-                max_group_scaler=max_g_scaler,
-                total_scaler=total_sc,
-                neb_num_images=self.num_images if self.cache_neb_endpoints else None,
-            )
-
-        batcher = self._make_optimize_autobatcher(
-            n_bands,
-            model=neb_model,
-            scaler_override=cached_scaler,
-            total_atoms=total_band_atoms,
-        )
-        final_bands = ts.optimize(
-            bands,
-            neb_model,
-            optimizer=neb_opt,
-            convergence_fn=generate_force_convergence_fn(self.fmax),
-            max_steps=self.max_steps,
-            steps_between_swaps=eff_swaps,
-            autobatcher=batcher,
-            pbar=self.pbar,
-            init_kwargs=neb_init_kw or None,
-            **neb_opt_kw,
-        )
-
-        if isinstance(batcher, InFlightAutoBatcher):
-            self.last_max_memory_scaler = batcher.max_memory_scaler
-            if use_cache and cached_scaler is None:
-                self._store_cached_scaler(
+            cached_scaler: Optional[float] = None
+            regime_key = 0
+            max_g_scaler = 0.0
+            max_g_atoms = 0
+            if use_cache:
+                regime_key, max_g_scaler, total_sc, max_g_atoms = (
+                    self._compute_batch_scaler_stats(bands, group_size=n_per_band)
+                )
+                cached_scaler = self._lookup_cached_scaler(
                     op_kind=neb_op_kind,
                     regime_key=regime_key,
-                    estimated_scaler=batcher.max_memory_scaler,
-                    effective_max_atoms=eff_max_atoms,
-                    max_group_atoms=max_g_atoms,
                     max_group_scaler=max_g_scaler,
+                    total_scaler=total_sc,
+                    neb_num_images=self.num_images if self.cache_neb_endpoints else None,
                 )
 
-        positions_np = final_bands.positions.detach().cpu().numpy()
-        energies_np = final_bands.energy.detach().cpu().numpy().reshape(-1)
+            batcher = self._make_optimize_autobatcher(
+                n_bands,
+                model=neb_model,
+                scaler_override=cached_scaler,
+                total_atoms=total_band_atoms,
+            )
+            final_bands = ts.optimize(
+                bands,
+                neb_model,
+                optimizer=neb_opt,
+                convergence_fn=generate_force_convergence_fn(self.fmax),
+                max_steps=self.max_steps,
+                steps_between_swaps=eff_swaps,
+                autobatcher=batcher,
+                pbar=self.pbar,
+                init_kwargs=neb_init_kw or None,
+                **neb_opt_kw,
+            )
+
+            if isinstance(batcher, InFlightAutoBatcher):
+                self.last_max_memory_scaler = batcher.max_memory_scaler
+                if use_cache and cached_scaler is None:
+                    self._store_cached_scaler(
+                        op_kind=neb_op_kind,
+                        regime_key=regime_key,
+                        estimated_scaler=batcher.max_memory_scaler,
+                        effective_max_atoms=eff_max_atoms,
+                        max_group_atoms=max_g_atoms,
+                        max_group_scaler=max_g_scaler,
+                    )
+
+            positions_np = final_bands.positions.detach().cpu().numpy()
+            energies_np = final_bands.energy.detach().cpu().numpy().reshape(-1)
 
         atom_offset = 0
         sys_offset = 0

@@ -42,8 +42,9 @@ from care.evaluators import TorchSimEvaluator
 torchsim_model = SevenNetModel(model="7net-omni", modal="matpes_pbe", enable_flash=True)
 evaluator = TorchSimEvaluator(
     model=torchsim_model,
-    optimizer="lbfgs",      # default for structural relaxation
-    neb_optimizer="fire",   # default for NEB (non-conservative forces)
+    optimizer="lbfgs",            # default for structural relaxation
+    neb_optimizer="fire",         # default for NEB ("fire2" also supported)
+    interpolation_method="idpp",  # default batched GPU/CPU IDPP
     autobatch=True,
     max_memory_padding=0.7,
 )

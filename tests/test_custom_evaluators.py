@@ -739,3 +739,193 @@ def test_lbfgs_default_relaxation_converges_faster_than_fire():
     res = ev.eval_single_point(slab)
     free_fmax = float(np.linalg.norm(res["forces"][4:], axis=1).max())
     assert free_fmax < 1e-3
+
+
+def test_batched_idpp_default_and_pbc_unwrap():
+    """Verify TorchSimEvaluator defaults to batched IDPP and unwraps PBC-wrapped FS atoms."""
+    from ase.mep import NEB as ASENEB
+    from care.evaluators.torchsim.idpp import unwrap_fs_to_is
+
+    surface = _make_test_slab()
+    surface.energy = 0.0
+    rxn_clean = _make_neb_reaction(surface)
+    rxn_wrapped = _make_neb_reaction(surface)
+    # Shift all atoms of fs_atoms by one lattice vector across PBC
+    cell_vec0 = rxn_wrapped.is_atoms.cell.array[0]
+    rxn_wrapped.fs_atoms.set_positions(rxn_wrapped.fs_atoms.get_positions() + cell_vec0)
+
+    ev = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        autobatch=False,
+        num_images=3,
+        climb=True,
+        k=0.1,
+        fmax=0.05,
+        max_steps=0,  # single-point NEB checks initial interpolated path directly
+    )
+    assert ev.interpolation_method == "idpp"
+    assert ev.small_batch_atom_threshold == 256
+    assert ev.disk_cache_autobatcher is True
+
+    init_fixed = rxn_clean.is_atoms.positions[:4].copy()
+    ev([rxn_clean, rxn_wrapped], reuse_states=True)
+
+    for rxn in (rxn_clean, rxn_wrapped):
+        assert rxn.neb_images is not None and len(rxn.neb_images) == 5
+        assert rxn.neb_energies is not None and len(rxn.neb_energies) == 5
+        # No spurious periodic jump between adjacent images
+        for a, b in zip(rxn.neb_images[:-1], rxn.neb_images[1:]):
+            max_jump = float(np.linalg.norm(b.positions - a.positions, axis=1).max())
+            assert max_jump < 2.0
+        for img in rxn.neb_images:
+            np.testing.assert_allclose(img.positions[:4], init_fixed, atol=1e-12)
+
+    # Wrapped and unwrapped reactions produce identical IDPP paths and energies
+    np.testing.assert_allclose(rxn_clean.neb_energies, rxn_wrapped.neb_energies, atol=1e-6)
+    for im_a, im_b in zip(rxn_clean.neb_images, rxn_wrapped.neb_images):
+        np.testing.assert_allclose(im_a.positions, im_b.positions, atol=1e-5)
+
+    # Batched PyTorch IDPP closely matches ASE IDPP on the unwrapped pair
+    fs_unw = unwrap_fs_to_is(rxn_clean.is_atoms, rxn_wrapped.fs_atoms)
+    ase_imgs = [rxn_clean.is_atoms.copy()] + [rxn_clean.is_atoms.copy() for _ in range(3)] + [fs_unw]
+    ASENEB(ase_imgs).interpolate(method="idpp", mic=True, apply_constraint=True)
+    pos_ase = np.stack([im.positions for im in ase_imgs])
+    pos_ts = np.stack([im.positions for im in rxn_clean.neb_images])
+    rmsd = float(np.sqrt(np.mean(np.sum((pos_ase - pos_ts) ** 2, axis=-1))))
+    assert rmsd < 5e-3
+
+
+def test_small_batch_probe_skip_and_disk_scaler_cache(tmp_path):
+    """Verify small-batch probe skip logic and persistent disk AutoBatcher cache."""
+    cache_file = tmp_path / "care_ts_cache.json"
+
+    ev1 = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        autobatch=True,
+        small_batch_atom_threshold=256,
+        disk_cache_autobatcher=True,
+        autobatcher_cache_path=cache_file,
+    )
+    # Uncached small batch skips AutoBatcher probing
+    assert ev1._should_skip_small_batch_probe(25) is True
+    assert ev1._should_skip_small_batch_probe(256) is True
+    assert ev1._should_skip_small_batch_probe(257) is False
+    # Explicit scaler bypasses probe skip (no probe occurs when scaler is known)
+    assert ev1._should_skip_small_batch_probe(25, scaler_override=100.0) is False
+
+    # Persisting a scaler entry writes disk cache and reloads in a fresh evaluator
+    rk = ev1._scaler_regime_key(2500.0)
+    ev1._store_cached_scaler(
+        op_kind="model",
+        regime_key=rk,
+        estimated_scaler=169_000.0,
+        effective_max_atoms=500_000,
+        max_group_atoms=50,
+        max_group_scaler=2500.0,
+    )
+    assert cache_file.exists()
+
+    ev2 = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        autobatch=True,
+        disk_cache_autobatcher=True,
+        autobatcher_cache_path=cache_file,
+    )
+    assert ev2._lookup_cached_scaler(
+        op_kind="model", regime_key=rk, max_group_scaler=2500.0, total_scaler=500_000.0
+    ) == pytest.approx(169_000.0)
+
+    # Different model dtype/cutoff produces a distinct fingerprint and does not collide
+    other_model = AnalyticalTorchSimModel(dtype=torch.float32)
+    ev_other = TorchSimEvaluator(
+        model=other_model,
+        autobatch=True,
+        disk_cache_autobatcher=True,
+        autobatcher_cache_path=cache_file,
+    )
+    assert (
+        ev_other._lookup_cached_scaler(
+            op_kind="model", regime_key=rk, max_group_scaler=2500.0, total_scaler=500_000.0
+        )
+        is None
+    )
+
+    # clear_autobatcher_cache(clear_disk=True) removes only this fingerprint from disk
+    ev2.clear_autobatcher_cache(clear_disk=True)
+    ev3 = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        autobatch=True,
+        disk_cache_autobatcher=True,
+        autobatcher_cache_path=cache_file,
+    )
+    assert (
+        ev3._lookup_cached_scaler(
+            op_kind="model", regime_key=rk, max_group_scaler=2500.0, total_scaler=500_000.0
+        )
+        is None
+    )
+
+
+def test_neb_fire2_optimizer_one_stage_and_two_stage():
+    """Verify optional neb_optimizer='fire2' (1-stage & 2-stage, with chunking) works cleanly."""
+    surface = _make_test_slab()
+    surface.energy = 0.0
+    rxn_fire = _make_neb_reaction(surface)
+    rxn_f2_a = _make_neb_reaction(surface)
+    rxn_f2_b = _make_neb_reaction(surface)
+    rxn_f2_2s = _make_neb_reaction(surface)
+    init_fixed = rxn_fire.is_atoms.positions[:4].copy()
+
+    ev_fire = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        neb_optimizer="fire",
+        autobatch=False,
+        num_images=3,
+        climb=True,
+        k=0.1,
+        fmax=0.02,
+        max_steps=80,
+    )
+    ev_fire2 = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        neb_optimizer="fire2",
+        autobatch=True,
+        max_memory_scaler=20.0,  # exercises VRAM-safe chunking across movable images
+        num_images=3,
+        climb=True,
+        k=0.1,
+        fmax=0.02,
+        max_steps=80,
+    )
+    ev_fire2_2stage = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        neb_optimizer="fire2",
+        neb_optimizer_kwargs={"two_stage_regular_fmax": 0.5},
+        autobatch=False,
+        num_images=3,
+        climb=True,
+        k=0.1,
+        fmax=0.02,
+        max_steps=80,
+    )
+    assert ev_fire2._resolve_neb_optimizer() == "fire2"
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ev_fire(rxn_fire, reuse_states=True)
+        ev_fire2([rxn_f2_a, rxn_f2_b], reuse_states=True)
+        ev_fire2_2stage(rxn_f2_2s, reuse_states=True)
+    assert not any("FIRE" in str(w.message) for w in caught)
+
+    for rxn in (rxn_f2_a, rxn_f2_b, rxn_f2_2s):
+        assert rxn.neb_images is not None and len(rxn.neb_images) == 5
+        assert rxn.neb_energies is not None and len(rxn.neb_energies) == 5
+        assert rxn.e_ts is not None
+        for img in rxn.neb_images:
+            np.testing.assert_allclose(img.positions[:4], init_fixed, atol=1e-12)
+        assert rxn.neb_energies[0] == pytest.approx(rxn_fire.neb_energies[0], abs=1e-6)
+        assert rxn.neb_energies[-1] == pytest.approx(rxn_fire.neb_energies[-1], abs=1e-6)
+        assert max(rxn.neb_energies) == pytest.approx(max(rxn_fire.neb_energies), abs=0.05)
+
+    # Identical bands in the same FIRE2 batch produce identical energies
+    np.testing.assert_allclose(rxn_f2_a.neb_energies, rxn_f2_b.neb_energies, atol=1e-6)
