@@ -2193,3 +2193,14 @@ def test_stage_items_from_named_argument_and_explicit_count():
     assert timings["probe_named"]["items"] == 3
     assert timings["probe_named"]["calls"] == 2
     assert timings["probe_explicit"]["items"] == 2
+
+
+def test_torchsim_default_num_configs_is_four():
+    """TorchSimEvaluator relaxes 4 adsorption configurations per intermediate by default."""
+    ev = TorchSimEvaluator(model=AnalyticalTorchSimModel(), autobatch=False)
+    assert ev.num_configs == 4
+    assert ev.patience == 3 * 4
+    ev1 = TorchSimEvaluator(model=AnalyticalTorchSimModel(), autobatch=False, num_configs=1)
+    assert ev1.num_configs == 1 and ev1.patience == 3
+    with pytest.raises(ValueError):
+        TorchSimEvaluator(model=AnalyticalTorchSimModel(), autobatch=False, num_configs=0)

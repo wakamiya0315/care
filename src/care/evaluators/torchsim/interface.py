@@ -422,6 +422,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         surface_domain: Optional[Sequence[str]] = None,
         pbar: bool = False,
         record_stage_timings: bool = True,
+        num_configs: int = 4,
         init_kwargs: Optional[dict[str, Any]] = None,
         optimizer_kwargs: Optional[dict[str, Any]] = None,
         neb_init_kwargs: Optional[dict[str, Any]] = None,
@@ -496,11 +497,18 @@ class TorchSimEvaluator(UniversalEvaluator):
             )
 
         opt_str = optimizer.name if isinstance(optimizer, Optimizer) else str(optimizer)
+        # Adsorption configurations relaxed per intermediate. The base default (1) places the
+        # adsorbate only on the first active site (on-top on fcc(111)), so species energies are
+        # not the most stable ones and reaction energies referenced to them (exported
+        # mechanisms) come out wrong; 4 covers top / bridge / fcc / hcp on close-packed facets.
+        if int(num_configs) < 1:
+            raise ValueError(f"num_configs must be >= 1, got {num_configs}.")
         super().__init__(
             optimizer=opt_str,
             interpolation_method=interpolation_method,
             num_images=num_images_val,
             k=k,
+            num_configs=int(num_configs),
             **kwargs,
         )
 
