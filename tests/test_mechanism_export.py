@@ -94,7 +94,10 @@ def _build_network():
     ch4_a = _ads("C", -24.1, [1300] * 3 + [1500] * 2 + [2900] + [3000] * 3 + [100] * 6, surface)
     ads_h2o = ElementaryReaction(components=([site, h2o], [h2o_a]), r_type="adsorption")
     ads_ch4 = ElementaryReaction(components=([site, ch4], [ch4_a]), r_type="adsorption")
-    crn = ReactionNetwork(reactions=[ads_co, ads_h2, diss, ads_h2o, ads_ch4])
+    # H2 also adsorbs molecularly: two sticking channels must share S0.
+    h2_a = _ads("[H][H]", -6.9, [3000, 600, 500, 300, 200, 100], surface)
+    ads_h2_mol = ElementaryReaction(components=([site, h2], [h2_a]), r_type="adsorption")
+    crn = ReactionNetwork(reactions=[ads_co, ads_h2, ads_h2_mol, diss, ads_h2o, ads_ch4])
     crn.add_catalyst(surface)
     return crn
 
@@ -142,6 +145,11 @@ def test_export_catalyst_mechanism(network, tmp_path):
     # Steps are keyed by CARE species codes: isomers stay separate species, so nothing
     # is merged here (CARE itself de-duplicates identical steps).
     assert rep["duplicates_merged"] == []
+    stick = {r["equation"]: r["sticking-coefficient"]["A"] for r in doc["surface-reactions"]
+             if "sticking-coefficient" in r}
+    h2_channels = [a for e, a in stick.items() if e.startswith("H2 +")]
+    assert len(h2_channels) == 2 and sum(h2_channels) == pytest.approx(1.0)
+    assert stick["CO + Cu(s) <=> CO(s)"] == pytest.approx(1.0)
     diss = [r for r in rep["reactions"] if r["kind"] == "rate"]
     assert len(diss) == 1 and diss[0]["arrhenius_fit_max_rel_err"] < 0.05
     # every surface species carries one site atom (element spelled like OpenSMOKE, "CU")

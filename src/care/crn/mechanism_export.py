@@ -625,6 +625,15 @@ def export_mechanism_yaml(
             parts.append(names[s.code] if n == 1 else f"{n} {names[s.code]}")
         return " + ".join(parts)
 
+    # A gas molecule hitting the surface can stick only once: when one gas species has
+    # several adsorption channels (e.g. O2 -> O2* and O2 -> 2 O*), S0 is shared equally
+    # so that the total sticking probability stays sticking_coefficient (<= 1).
+    n_channels: dict[str, int] = defaultdict(int)
+    for e in kept:
+        if e["kind"] == "sticking":
+            n_channels[e["sticking_species"]] += 1
+    report["sticking_channels"] = dict(n_channels)
+
     rxn_yaml = []
     rxn_report = []
     for e in sorted(kept, key=lambda e: e["index"]):
@@ -634,7 +643,11 @@ def export_mechanism_yaml(
         else:
             item = {
                 "equation": eq,
-                "sticking-coefficient": {"A": float(sticking_coefficient), "b": 0.0, "Ea": 0.0},
+                "sticking-coefficient": {
+                    "A": float(sticking_coefficient) / n_channels[e["sticking_species"]],
+                    "b": 0.0,
+                    "Ea": 0.0,
+                },
                 "sticking-species": e["sticking_species"],
             }
         rxn_yaml.append(item)
@@ -649,6 +662,11 @@ def export_mechanism_yaml(
                 "dG_act_eV_at_T_select": e["dG_act_eV_at_T_select"],
                 "dG_rxn_eV_at_T_select": e["dG_rxn_eV_at_T_select"],
                 "arrhenius_fit_max_rel_err": e.get("fit_max_rel_err"),
+                "sticking_coefficient": (
+                    float(sticking_coefficient) / n_channels[e["sticking_species"]]
+                    if e["kind"] == "sticking"
+                    else None
+                ),
             }
         )
     report["reactions"] = rxn_report
