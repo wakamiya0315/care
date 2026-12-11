@@ -1511,3 +1511,60 @@ def test_v5_higher_order_saddle_guard_and_barrierless_dense_check():
     for cand in snapped:
         assert float(np.min(cand.positions[[2, 3], 2])) == pytest.approx(1.6, abs=1e-6)
         assert float(cand.positions[4, 2]) == pytest.approx(1.6, abs=1e-6)
+
+    # Adsorbate Hessian with 0 imaginary modes is rejected as no_adsorbate_imaginary_mode
+    class PureMinimumModel(ModelInterface):
+        def __init__(self):
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_stress = False
+            self._compute_forces = True
+            self._memory_scales_with = "n_atoms"
+
+        def forward(self, state: ts.SimState, **kwargs) -> dict[str, torch.Tensor]:
+            pos = state.positions.detach().clone().requires_grad_(True)
+            e_list = []
+            for s in range(state.n_systems):
+                p = pos[state.system_idx == s]
+                e = 3.0 * ((p[1] - torch.tensor([5.0, 5.0, 5.0], dtype=pos.dtype)) ** 2).sum()
+                e_list.append(e)
+            E = torch.stack(e_list)
+            F = -torch.autograd.grad(E.sum(), pos, create_graph=False)[0]
+            return {"energy": E.detach(), "forces": F.detach()}
+
+    ev_min = TorchSimEvaluator(
+        model=PureMinimumModel(),
+        autobatch=False,
+        compute_vibrations=True,
+        vib_tighten_saddle=False,
+    )
+    fake_res = [
+        {
+            "is_atoms": rxn_2nd.is_atoms.copy(),
+            "fs_atoms": rxn_2nd.fs_atoms.copy(),
+            "ts_atoms": Atoms(
+                "CuH",
+                positions=[[0.0, 0.0, 0.0], [5.0, 5.0, 5.0]],
+                cell=[20.0, 20.0, 20.0],
+                pbc=True,
+                constraint=FixAtoms(indices=[0]),
+            ),
+            "neb_energies": [1.0, 0.5, 1.0],
+            "ts_energy": 0.5,
+            "mode_vector": torch.zeros((2, 3), dtype=torch.float64),
+            "ts_validation": {
+                "status": "verified",
+                "is_verified": True,
+                "failure_reasons": [],
+            },
+        }
+    ]
+    fake_res[0]["ts_atoms"].set_array("atom_tags", np.array([0, 1]))
+    ev_min._attach_vibrations_and_thermo_batched(fake_res, [None], [None])
+    v_min = fake_res[0]["ts_validation"]
+    assert v_min["ts_below_endpoint"] is True
+    assert v_min["is_first_order_saddle"] is False
+    assert "no_adsorbate_imaginary_mode" in v_min["failure_reasons"]
+    assert v_min["status"] == "unverified"
+    assert v_min["is_verified"] is False

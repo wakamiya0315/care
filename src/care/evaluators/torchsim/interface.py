@@ -3172,6 +3172,9 @@ class TorchSimEvaluator(UniversalEvaluator):
             res["thermo"] = thermo_dict
 
             st_ts = thermo_dict["states"].get("ts")
+            val["ts_below_endpoint"] = bool(
+                (not is_bl) and (e_ts < e_is - 1e-3 or e_ts < e_fs - 1e-3)
+            )
             if st_ts is not None:
                 val["vib_checked"] = True
                 val["n_imag_ts"] = st_ts["n_imag"]
@@ -3184,6 +3187,11 @@ class TorchSimEvaluator(UniversalEvaluator):
                 if st_ts["is_higher_order_saddle"]:
                     if "higher_order_saddle" not in val["failure_reasons"]:
                         val["failure_reasons"].append("higher_order_saddle")
+                    val["status"] = "unverified"
+                    val["is_verified"] = False
+                elif not st_ts["is_first_order_saddle"]:
+                    if "no_adsorbate_imaginary_mode" not in val["failure_reasons"]:
+                        val["failure_reasons"].append("no_adsorbate_imaginary_mode")
                     val["status"] = "unverified"
                     val["is_verified"] = False
             else:
