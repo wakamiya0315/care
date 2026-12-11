@@ -31,7 +31,9 @@ def reaction_to_dict(rxn: "ElementaryReaction") -> dict:
         "neb_images": serialize_complex_data(rxn.neb_images),
         "neb_energies": serialize_complex_data(rxn.neb_energies),
         "is_atoms": serialize_complex_data(rxn.is_atoms),
+        "ts_atoms": serialize_complex_data(getattr(rxn, "ts_atoms", None)),
         "fs_atoms": serialize_complex_data(rxn.fs_atoms),
+        "ts_validation": getattr(rxn, "ts_validation", None),
     }
 
 def reaction_from_dict(data: dict, registry: dict) -> ElementaryReaction:
@@ -69,7 +71,9 @@ def reaction_from_dict(data: dict, registry: dict) -> ElementaryReaction:
     rxn.neb_images = deserialize_complex_data(data.get("neb_images"))
     rxn.neb_energies = deserialize_complex_data(data.get("neb_energies"))
     rxn.is_atoms = deserialize_complex_data(data.get("is_atoms"))
+    rxn.ts_atoms = deserialize_complex_data(data.get("ts_atoms"))
     rxn.fs_atoms = deserialize_complex_data(data.get("fs_atoms"))
+    rxn.ts_validation = data.get("ts_validation")
     
     # Restore extra intermediates
     extra_codes = data.get("extra_intermediates_codes", [])

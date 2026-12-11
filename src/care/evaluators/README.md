@@ -42,12 +42,17 @@ from care.evaluators import TorchSimEvaluator
 torchsim_model = SevenNetModel(model="7net-omni", modal="matpes_pbe", enable_flash=True)
 evaluator = TorchSimEvaluator(
     model=torchsim_model,
-    optimizer="lbfgs",            # default for structural relaxation
-    neb_optimizer="fire",         # default for NEB ("fire2" also supported)
-    interpolation_method="idpp",  # default batched GPU/CPU IDPP
+    ts_method="neb_dimer",          # default: Regular var-spring NEB (60) -> Batched Improved Dimer (150) + IRC
+    optimizer="lbfgs",              # default for structural relaxation
+    neb_optimizer="fire2",          # default for NEB ("fire" also supported)
+    interpolation_method="idpp",    # default batched GPU/CPU IDPP (supports heterogeneous image counts)
+    num_images="auto",              # default: spacing <= 0.8 A, clamped to odd [7, 11]
+    var_spring_range=(0.5, 5.0),    # default Henkelman (2000) energy-weighted variable spring
     autobatch=True,
     max_memory_padding=0.7,
 )
+# Export only validated reactions for downstream MKM/CFD:
+# kinetics = crn.export_verified_kinetics_dict(require_verified_ts=True)
 ```
 
 **Python compatibility:** FairChem v1 currently supports Python 3.12 only. Its

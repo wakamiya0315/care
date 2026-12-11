@@ -8,12 +8,15 @@ reduced minimum-image pairwise distances and batched MDMin optimization.
 from __future__ import annotations
 
 from collections.abc import Sequence
+import math
 
 from ase import Atoms
 from ase.constraints import FixAtoms as ASEFixAtoms
+from ase.data import covalent_radii
 from ase.geometry import find_mic
 from ase.geometry.minkowski_reduction import minkowski_reduce
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 import torch
 import torch_sim as ts
 
@@ -45,6 +48,220 @@ def unwrap_fs_to_is(is_atoms: Atoms, fs_atoms: Atoms) -> Atoms:
     dr_mic, _ = find_mic(p1 - p0, cell, pbc)
     fs_out.set_positions(p0 + dr_mic)
     return fs_out
+
+
+def _mic_distance_matrix(
+    pos_a: np.ndarray, pos_b: np.ndarray, cell: np.ndarray, pbc: np.ndarray
+) -> np.ndarray:
+    """Pairwise MIC distance matrix ``D[i, j] = ||pos_b[j] - pos_a[i]||_MIC``."""
+    diff = pos_b[None, :, :] - pos_a[:, None, :]
+    if pbc.any() and abs(float(np.linalg.det(cell))) > 1e-12:
+        flat = diff.reshape(-1, 3)
+        mic_flat, _ = find_mic(flat, cell, pbc)
+        diff = mic_flat.reshape(diff.shape)
+    return np.linalg.norm(diff, axis=-1)
+
+
+def _infer_adsorbate_components(
+    atoms: Atoms, ads_indices: list[int], scale: float = 1.25
+) -> list[list[int]]:
+    """Connected components of adsorbate atoms via covalent radii MIC cutoffs."""
+    if not ads_indices:
+        return []
+    pos = atoms.get_positions()[ads_indices]
+    cell = atoms.cell.array
+    pbc = np.asarray(atoms.pbc, dtype=bool)
+    dmat = _mic_distance_matrix(pos, pos, cell, pbc)
+    nums = atoms.get_atomic_numbers()[ads_indices]
+    radii = np.array([covalent_radii[int(z)] for z in nums], dtype=np.float64)
+    cutoff = scale * (radii[:, None] + radii[None, :])
+
+    n = len(ads_indices)
+    visited = [False] * n
+    comps: list[list[int]] = []
+    for start in range(n):
+        if visited[start]:
+            continue
+        stack = [start]
+        visited[start] = True
+        comp: list[int] = []
+        while stack:
+            cur = stack.pop()
+            comp.append(ads_indices[cur])
+            for nxt in range(n):
+                if not visited[nxt] and nxt != cur and dmat[cur, nxt] <= cutoff[cur, nxt]:
+                    visited[nxt] = True
+                    stack.append(nxt)
+        comps.append(sorted(comp))
+    return comps
+
+
+def _hungarian_within_group(
+    is_pos: np.ndarray,
+    fs_pos: np.ndarray,
+    syms: np.ndarray,
+    is_group: list[int],
+    fs_group: list[int],
+    cell: np.ndarray,
+    pbc: np.ndarray,
+) -> tuple[dict[int, int], float]:
+    """Match same-element atoms between ``is_group`` and ``fs_group`` by min squared MIC distance."""
+    mapping: dict[int, int] = {}
+    total_cost = 0.0
+    is_arr = np.asarray(is_group, dtype=int)
+    fs_arr = np.asarray(fs_group, dtype=int)
+    elems_is = sorted(set(syms[is_arr]))
+    elems_fs = sorted(set(syms[fs_arr]))
+    if elems_is != elems_fs:
+        return {}, float("inf")
+    for elem in elems_is:
+        i_idx = is_arr[syms[is_arr] == elem]
+        f_idx = fs_arr[syms[fs_arr] == elem]
+        if len(i_idx) != len(f_idx):
+            return {}, float("inf")
+        dmat = _mic_distance_matrix(is_pos[i_idx], fs_pos[f_idx], cell, pbc)
+        if len(i_idx) == 1:
+            mapping[int(i_idx[0])] = int(f_idx[0])
+            total_cost += float(dmat[0, 0])
+        else:
+            r_ind, c_ind = linear_sum_assignment(dmat * dmat)
+            for r_i, c_i in zip(r_ind, c_ind):
+                mapping[int(i_idx[r_i])] = int(f_idx[c_i])
+                total_cost += float(dmat[r_i, c_i])
+    return mapping, total_cost
+
+
+def match_identical_adsorbate_atoms(
+    is_atoms: Atoms,
+    fs_atoms: Atoms,
+    *,
+    fragment_groups: Sequence[Sequence[int]] | None = None,
+) -> tuple[Atoms, float]:
+    """Permute identical-element adsorbate atoms in ``fs_atoms`` to minimize MIC distance.
+
+    Strictly preserves:
+    1. All fixed atoms (``FixAtoms``) and slab atoms (``atom_tags == 0``).
+    2. Target bond-breaking fragment correspondence: when ``fragment_groups``
+       (e.g. ``[frag_B, frag_C]`` from breaking target bond ``(u, v)``) is given,
+       permutations occur only within each fragment (and whole-fragment swaps are
+       permitted only between chemically identical fragments such as ``2H*`` or ``2O*``).
+       When ``fragment_groups`` is omitted, adsorbate connected components in ``fs_atoms``
+       are used so chemically distinct fragments are never cross-swapped.
+    """
+    fs_out = fs_atoms.copy()
+    if len(is_atoms) != len(fs_out) or len(is_atoms) == 0:
+        return fs_out, 0.0
+
+    syms_is = np.asarray(is_atoms.get_chemical_symbols())
+    syms_fs = np.asarray(fs_out.get_chemical_symbols())
+    if not np.array_equal(syms_is, syms_fs):
+        return fs_out, 0.0
+
+    fixed_set = set(_fixed_indices(is_atoms)) | set(_fixed_indices(fs_out))
+    if "atom_tags" in is_atoms.arrays:
+        tags = np.asarray(is_atoms.get_array("atom_tags"))
+        ads_indices = [i for i in range(len(is_atoms)) if int(tags[i]) == 1 and i not in fixed_set]
+    else:
+        ads_indices = [i for i in range(len(is_atoms)) if i not in fixed_set]
+
+    if len(ads_indices) <= 1:
+        return fs_out, 0.0
+
+    cell = is_atoms.cell.array
+    pbc = np.asarray(is_atoms.pbc, dtype=bool)
+    pos_is = is_atoms.get_positions()
+    pos_fs = fs_out.get_positions()
+
+    ads_set = set(ads_indices)
+    groups: list[list[int]] = []
+    if fragment_groups:
+        seen: set[int] = set()
+        for grp in fragment_groups:
+            clean = sorted(int(i) for i in grp if int(i) in ads_set and int(i) not in seen)
+            if clean:
+                groups.append(clean)
+                seen.update(clean)
+        leftover = sorted(ads_set - seen)
+        if leftover:
+            groups.append(leftover)
+    else:
+        groups = _infer_adsorbate_components(fs_out, ads_indices)
+
+    if not groups:
+        return fs_out, 0.0
+
+    # Baseline identity cost across all movable adsorbate atoms
+    d_identity = _mic_distance_matrix(pos_is[ads_indices], pos_fs[ads_indices], cell, pbc)
+    baseline_cost = float(np.trace(d_identity))
+
+    # Candidate 1: within-fragment Hungarian matching (preserves every fragment assignment)
+    best_mapping: dict[int, int] = {}
+    within_cost = 0.0
+    valid_within = True
+    for grp in groups:
+        m, c = _hungarian_within_group(pos_is, pos_fs, syms_is, grp, grp, cell, pbc)
+        if not math.isfinite(c):
+            valid_within = False
+            break
+        best_mapping.update(m)
+        within_cost += c
+
+    best_cost = within_cost if valid_within else baseline_cost
+    if not valid_within:
+        best_mapping = {i: i for i in ads_indices}
+
+    # Candidate 2: if exactly two fragments have identical stoichiometry (e.g. H2* -> 2H*, O2* -> 2O*),
+    # also consider swapping the two whole fragments.
+    if len(groups) == 2:
+        g0, g1 = groups[0], groups[1]
+        if sorted(syms_is[g0].tolist()) == sorted(syms_is[g1].tolist()):
+            m01, c01 = _hungarian_within_group(pos_is, pos_fs, syms_is, g0, g1, cell, pbc)
+            m10, c10 = _hungarian_within_group(pos_is, pos_fs, syms_is, g1, g0, cell, pbc)
+            if math.isfinite(c01) and math.isfinite(c10) and (c01 + c10) + 1e-4 < best_cost:
+                best_cost = c01 + c10
+                best_mapping = {**m01, **m10}
+
+    saving = baseline_cost - best_cost
+    if saving <= 1e-4:
+        return fs_out, 0.0
+
+    perm = np.arange(len(fs_out), dtype=int)
+    for is_i, fs_j in best_mapping.items():
+        perm[is_i] = fs_j
+    fs_out.set_positions(pos_fs[perm])
+    return fs_out, float(saving)
+
+
+def compute_auto_num_images(
+    is_atoms: Atoms,
+    fs_atoms: Atoms,
+    *,
+    target_spacing: float = 0.8,
+    min_images: int = 7,
+    max_images: int = 11,
+    force_odd: bool = True,
+) -> tuple[int, float]:
+    """Select intermediate image count so initial 3N spacing is ``<= target_spacing``.
+
+    ``fs_atoms`` should already be MIC-unwrapped relative to ``is_atoms``.
+    Returns ``(n_images, path_len_3N_A)``.
+    """
+    if target_spacing <= 0:
+        raise ValueError(f"target_spacing must be > 0, got {target_spacing}")
+    if min_images < 1 or max_images < min_images:
+        raise ValueError(
+            f"Invalid image bounds: min_images={min_images}, max_images={max_images}"
+        )
+    diff = fs_atoms.get_positions() - is_atoms.get_positions()
+    path_len = float(np.linalg.norm(diff))
+    raw_n = max(1, math.ceil(path_len / target_spacing) - 1) if path_len > 1e-8 else min_images
+    n = max(min_images, min(max_images, raw_n))
+    if force_odd and n % 2 == 0:
+        if n + 1 <= max_images:
+            n += 1
+        elif n - 1 >= min_images:
+            n -= 1
+    return int(n), path_len
 
 
 def _build_nonzero_shift_cart(
@@ -156,7 +373,7 @@ def _neb_forces_uniform_band(
 def interpolate_idpp_batched(
     bands: "ts.SimState",
     is_list: Sequence[Atoms],
-    n_images: int,
+    n_images: int | Sequence[int],
     *,
     fmax: float = 0.1,
     steps: int = 100,
@@ -166,36 +383,49 @@ def interpolate_idpp_batched(
 ) -> "ts.SimState":
     """Refine linearly interpolated NEB bands in-place with batched PyTorch IDPP.
 
-    ``bands`` must already be linearly interpolated with MIC-unwrapped endpoints
-    (e.g. from ``torch_sim.workflows.neb.interpolate_path``). Bands are grouped by
-    atom count and relaxed in float64 on ``bands.device`` via batched ``MDMin``,
-    preserving ``FixAtoms`` constraints and fixed endpoints.
+    ``bands`` must already be linearly interpolated with MIC-unwrapped endpoints.
+    ``n_images`` may be a single ``int`` (uniform across all bands) or a sequence
+    of per-band intermediate image counts (e.g. from ``num_images="auto"``).
+    Bands are bucketed by ``(n_atoms, n_images)`` and relaxed in float64 on
+    ``bands.device`` via batched ``MDMin``, preserving ``FixAtoms`` and endpoints.
     """
-    if n_images <= 0 or not is_list:
+    if not is_list:
         return bands
 
-    n_per_band = n_images + 2
+    if isinstance(n_images, int):
+        n_images_list = [n_images] * len(is_list)
+    else:
+        n_images_list = [int(v) for v in n_images]
+        if len(n_images_list) != len(is_list):
+            raise ValueError(
+                f"n_images length ({len(n_images_list)}) must match is_list ({len(is_list)})"
+            )
+
+    if all(n <= 0 for n in n_images_list):
+        return bands
+
     device = bands.device
     calc_dtype = torch.float64
 
     n_atoms_per_band = [len(a) for a in is_list]
     band_offsets: list[int] = []
     off = 0
-    for na in n_atoms_per_band:
+    for na, ni in zip(n_atoms_per_band, n_images_list):
         band_offsets.append(off)
-        off += na * n_per_band
+        off += na * (ni + 2)
 
-    buckets: dict[int, list[int]] = {}
-    for b_idx, na in enumerate(n_atoms_per_band):
-        if na > 1:
-            buckets.setdefault(na, []).append(b_idx)
+    buckets: dict[tuple[int, int], list[int]] = {}
+    for b_idx, (na, ni) in enumerate(zip(n_atoms_per_band, n_images_list)):
+        if na > 1 and ni > 0:
+            buckets.setdefault((na, ni), []).append(b_idx)
 
     if not buckets:
         return bands
 
     new_positions = bands.positions.clone()
 
-    for na, b_indices in buckets.items():
+    for (na, n_img_b), b_indices in buckets.items():
+        n_per_band = n_img_b + 2
         B = len(b_indices)
         pos_b = torch.empty((B, n_per_band, na, 3), device=device, dtype=calc_dtype)
         cells_np = np.empty((B, 3, 3), dtype=np.float64)
@@ -228,29 +458,29 @@ def interpolate_idpp_batched(
         _, d_final = _batched_mic_pairwise(pos_b[:, -1], cells_b, inv_cells_b, pbc_b, shift_b)
 
         fracs = torch.linspace(
-            1.0 / (n_images + 1),
-            n_images / (n_images + 1),
-            n_images,
+            1.0 / (n_img_b + 1),
+            n_img_b / (n_img_b + 1),
+            n_img_b,
             device=device,
             dtype=calc_dtype,
         )
         d_delta = d_final - d_init
         target_int = d_init[:, None, :, :] + fracs[None, :, None, None] * d_delta[:, None, :, :]
 
-        BM = B * n_images
-        cells_flat = cells_b[:, None].expand(B, n_images, 3, 3).reshape(BM, 3, 3)
-        inv_cells_flat = inv_cells_b[:, None].expand(B, n_images, 3, 3).reshape(BM, 3, 3)
-        pbc_flat = pbc_b[:, None].expand(B, n_images, 3).reshape(BM, 3)
+        BM = B * n_img_b
+        cells_flat = cells_b[:, None].expand(B, n_img_b, 3, 3).reshape(BM, 3, 3)
+        inv_cells_flat = inv_cells_b[:, None].expand(B, n_img_b, 3, 3).reshape(BM, 3, 3)
+        pbc_flat = pbc_b[:, None].expand(B, n_img_b, 3).reshape(BM, 3)
         shift_flat = (
             shift_b[:, None]
-            .expand(B, n_images, shift_b.shape[1], 3)
+            .expand(B, n_img_b, shift_b.shape[1], 3)
             .reshape(BM, shift_b.shape[1], 3)
         )
         target_flat = target_int.reshape(BM, na, na)
         eye_mask = torch.eye(na, device=device, dtype=torch.bool)[None, :, :]
         fixed_int = fixed_b[:, None, :, None]  # (B, 1, N, 1)
 
-        vel = torch.zeros((B, n_images, na, 3), device=device, dtype=calc_dtype)
+        vel = torch.zeros((B, n_img_b, na, 3), device=device, dtype=calc_dtype)
         active = torch.ones(B, device=device, dtype=torch.bool)
         initialized_vel = False
 
@@ -265,9 +495,9 @@ def interpolate_idpp_batched(
                 eye_mask,
             )
             energies = torch.zeros((B, n_per_band), device=device, dtype=calc_dtype)
-            energies[:, 1:-1] = e_int_flat.view(B, n_images)
+            energies[:, 1:-1] = e_int_flat.view(B, n_img_b)
             raw_forces = torch.zeros((B, n_per_band, na, 3), device=device, dtype=calc_dtype)
-            raw_forces[:, 1:-1] = f_int_flat.view(B, n_images, na, 3)
+            raw_forces[:, 1:-1] = f_int_flat.view(B, n_img_b, na, 3)
             raw_forces[:, 1:-1] = raw_forces[:, 1:-1].masked_fill(fixed_int, 0.0)
 
             neb_f = _neb_forces_uniform_band(

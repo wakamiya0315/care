@@ -746,3 +746,115 @@ class ReactionNetwork(nx.DiGraph):
             fontname=fontname,
             dpi=dpi
         )
+
+    def get_verified_reactions(
+        self,
+        *,
+        include_barrierless: bool = True,
+        include_non_neb: bool = True,
+    ) -> list[ElementaryReaction]:
+        """Return reactions safe for downstream kinetic/CFD export.
+
+        Excludes any NEB reaction whose ``ts_validation`` is missing or not
+        marked verified (preventing unverified barriers from leaking to CFD).
+        """
+        out: list[ElementaryReaction] = []
+        for rxn in self.reactions:
+            if not rxn.requires_neb:
+                if include_non_neb:
+                    out.append(rxn)
+                continue
+            val = getattr(rxn, "ts_validation", None)
+            if not isinstance(val, dict) or not val.get("is_verified", False):
+                continue
+            if not include_barrierless and val.get("status") == "barrierless_candidate":
+                continue
+            out.append(rxn)
+        return out
+
+    def get_unverified_reactions(self) -> list[ElementaryReaction]:
+        """Return NEB reactions that have not passed TS validation."""
+        out: list[ElementaryReaction] = []
+        for rxn in self.reactions:
+            if not rxn.requires_neb:
+                continue
+            if not rxn.is_ts_verified:
+                out.append(rxn)
+        return out
+
+    def get_ts_validation_summary(self) -> dict:
+        """Summarize TS validation statuses across all NEB reactions."""
+        neb_rxns = [r for r in self.reactions if r.requires_neb]
+        counts = {
+            "total_neb": len(neb_rxns),
+            "verified": 0,
+            "barrierless_candidate": 0,
+            "unverified": 0,
+            "failed": 0,
+            "not_validated": 0,
+        }
+        for r in neb_rxns:
+            val = getattr(r, "ts_validation", None)
+            if not isinstance(val, dict):
+                counts["not_validated"] += 1
+            else:
+                st = str(val.get("status", "unverified"))
+                if st in counts:
+                    counts[st] += 1
+                else:
+                    counts["unverified"] += 1
+        return counts
+
+    def export_verified_kinetics_dict(
+        self,
+        *,
+        require_verified_ts: bool = True,
+        include_barrierless: bool = True,
+        include_non_neb: bool = True,
+    ) -> dict:
+        """Build a CFD/MKM-ready kinetic dictionary guarding against unverified barriers.
+
+        When ``require_verified_ts=True`` (default), unverified NEB reactions are
+        excluded from ``reactions`` and listed separately under
+        ``excluded_unverified_reactions`` with their diagnostic failure reasons.
+        """
+        exported: list[dict] = []
+        excluded: list[dict] = []
+        for idx, rxn in enumerate(self.reactions):
+            val = getattr(rxn, "ts_validation", None)
+            is_verified = rxn.is_ts_verified
+            if (
+                rxn.requires_neb
+                and not include_barrierless
+                and isinstance(val, dict)
+                and val.get("status") == "barrierless_candidate"
+            ):
+                is_verified = False
+
+            if not rxn.requires_neb and not include_non_neb:
+                continue
+
+            entry = {
+                "index": idx,
+                "reaction": rxn.repr_hr,
+                "r_type": rxn.r_type,
+                "stoic": dict(rxn.stoic) if rxn.stoic else {},
+                "requires_neb": bool(rxn.requires_neb),
+                "e_is": rxn.e_is,
+                "e_fs": rxn.e_fs,
+                "e_ts": rxn.e_ts,
+                "e_rxn": rxn.e_rxn,
+                "e_act": rxn.e_act,
+                "ts_validation": dict(val) if isinstance(val, dict) else None,
+            }
+            if require_verified_ts and rxn.requires_neb and not is_verified:
+                excluded.append(entry)
+            else:
+                exported.append(entry)
+
+        return {
+            "summary": self.get_ts_validation_summary(),
+            "require_verified_ts": bool(require_verified_ts),
+            "reactions": exported,
+            "excluded_unverified_reactions": excluded,
+        }

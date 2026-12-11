@@ -429,7 +429,7 @@ def test_batched_neb_linear_and_idpp():
         interpolation_method="idpp",
     )
     assert ts_ev_default._resolve_ts_optimizer() == Optimizer.lbfgs
-    assert ts_ev_default._resolve_neb_optimizer() == Optimizer.fire
+    assert ts_ev_default._resolve_neb_optimizer() == "fire2"
     with warnings.catch_warnings(record=True) as caught_default:
         warnings.simplefilter("always")
         ts_ev_default(rxn_idpp, reuse_states=True)
@@ -732,7 +732,7 @@ def test_lbfgs_default_relaxation_converges_faster_than_fire():
 
     ev = TorchSimEvaluator(model=AnalyticalTorchSimModel(), autobatch=False, fmax=1e-3, max_steps=100)
     assert ev._resolve_ts_optimizer() == Optimizer.lbfgs
-    assert ev._resolve_neb_optimizer() == Optimizer.fire
+    assert ev._resolve_neb_optimizer() == "fire2"
     ev([slab])
 
     np.testing.assert_allclose(slab.positions[:4], init_fixed, atol=1e-12)
@@ -929,3 +929,313 @@ def test_neb_fire2_optimizer_one_stage_and_two_stage():
 
     # Identical bands in the same FIRE2 batch produce identical energies
     np.testing.assert_allclose(rxn_f2_a.neb_energies, rxn_f2_b.neb_energies, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# CARE v4: neb_dimer default, num_images="auto", Hungarian, IRC, CFD export guard
+# ---------------------------------------------------------------------------
+
+
+def test_v4_defaults_and_auto_num_images_heterogeneous_batch():
+    """Verify CARE v4 defaults and heterogeneous-image batched IDPP + neb_dimer."""
+    from care.evaluators.torchsim.idpp import compute_auto_num_images
+
+    ev = TorchSimEvaluator(model=AnalyticalTorchSimModel(), autobatch=False)
+    assert ev.ts_method == "neb_dimer"
+    assert ev._resolve_ts_optimizer() == Optimizer.lbfgs
+    assert ev._resolve_neb_optimizer() == "fire2"
+    assert ev.interpolation_method == "idpp"
+    assert ev.num_images == "auto"
+    assert ev.target_image_spacing == pytest.approx(0.8)
+    assert ev.min_images == 7
+    assert ev.max_images == 11
+    assert ev.var_spring_range == (0.5, 5.0)
+    assert ev.regular_neb_max_steps == 60
+    assert ev.dimer_max_steps == 150
+    assert ev.neb_maxstep == pytest.approx(0.1)
+    assert ev.fmax == pytest.approx(0.05)
+    assert ev.cache_neb_endpoints is True
+    assert ev.small_batch_atom_threshold == 256
+    assert ev.disk_cache_autobatcher is True
+    assert ev.hungarian_matching is True
+    assert ev.barrierless_guard is True
+    assert ev.verify_irc is True
+    assert ev.regenerate_failed_endpoints is True
+
+    # Auto image count selection across short, medium, and long 3N paths
+    a0 = Atoms("CuH", positions=[[0, 0, 0], [0.0, 0.0, 2.0]], cell=[20, 20, 20], pbc=True)
+    for disp, expected_n in [(3.2, 7), (6.5, 9), (9.0, 11)]:
+        a1 = a0.copy()
+        a1.positions[1, 0] += disp
+        n_img, plen = compute_auto_num_images(
+            a0, a1, target_spacing=0.8, min_images=7, max_images=11
+        )
+        assert plen == pytest.approx(disp, abs=1e-6)
+        assert n_img == expected_n
+        assert n_img % 2 == 1
+        if disp <= 8.8:
+            assert plen / (n_img + 1) <= 0.8 + 1e-9
+
+    # Heterogeneous batch (one short 7-image band + one long 9-image band in one GPU/CPU call)
+    surface = _make_test_slab()
+    surface.energy = 0.0
+    rxn_short = _make_neb_reaction(surface)
+    rxn_long = _make_neb_reaction(surface)
+    # Stretch rxn_long H atom across 6.5 A so auto picks 9 images while rxn_short picks 7
+    rxn_long.fs_atoms.positions[-1, 0] = rxn_long.is_atoms.positions[-1, 0] + 6.5
+    rxn_long.fs_atoms.set_cell([20.0, 20.0, 20.0], scale_atoms=False)
+    rxn_long.is_atoms.set_cell([20.0, 20.0, 20.0], scale_atoms=False)
+
+    ev_auto = TorchSimEvaluator(
+        model=AnalyticalTorchSimModel(),
+        autobatch=False,
+        num_images="auto",
+        target_image_spacing=0.8,
+        min_images=7,
+        max_images=11,
+        max_steps=8,
+        verify_irc=False,
+    )
+    ev_auto([rxn_short, rxn_long], reuse_states=True)
+    assert len(rxn_short.neb_images) == 7 + 2
+    assert len(rxn_long.neb_images) == 9 + 2
+    assert rxn_short.ts_validation["n_images"] == 7
+    assert rxn_long.ts_validation["n_images"] == 9
+
+
+def test_constrained_hungarian_matching_preserves_fragments_and_fixed_atoms():
+    """Hungarian matching fixes within-fragment swaps while preserving bond cleavage & fixed atoms."""
+    from care.evaluators.torchsim.idpp import match_identical_adsorbate_atoms
+
+    # Slab Cu (0, fixed), C (1), H1 (2) & H2 (3) on C (frag B = [1, 2, 3]), cleaved H3 (4) (frag C = [4])
+    is_at = Atoms(
+        "CuCHHH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.0, 2.0, 2.0],
+            [1.0, 2.0, 2.5],  # H1 on C
+            [3.0, 2.0, 2.5],  # H2 on C
+            [2.0, 3.2, 2.5],  # H3 cleaved
+        ],
+        cell=[15.0, 15.0, 15.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    is_at.set_array("atom_tags", np.array([0, 1, 1, 1, 1]))
+
+    # In FS: H1 & H2 inside frag B swapped places (2.0 A saving), while H3 (frag C) moved near H1's old spot.
+    # Fragment-preserving Hungarian MUST swap H1<->H2 inside frag B, but MUST NOT cross-swap H3 with H1/H2.
+    fs_at = is_at.copy()
+    fs_at.set_positions(
+        [
+            [0.0, 0.0, 0.0],
+            [2.0, 2.0, 2.0],
+            [3.0, 2.0, 2.5],  # H1 moved to H2's spot
+            [1.0, 2.0, 2.5],  # H2 moved to H1's spot
+            [1.1, 2.1, 2.5],  # cleaved H3 happens to sit near H1
+        ]
+    )
+    matched, saving = match_identical_adsorbate_atoms(
+        is_at, fs_at, fragment_groups=[[1, 2, 3], [4]]
+    )
+    assert saving > 1.0
+    # Fixed Cu untouched
+    np.testing.assert_allclose(matched.positions[0], is_at.positions[0], atol=1e-12)
+    # Within-fragment H1 & H2 unswapped
+    np.testing.assert_allclose(matched.positions[2], [1.0, 2.0, 2.5], atol=1e-12)
+    np.testing.assert_allclose(matched.positions[3], [3.0, 2.0, 2.5], atol=1e-12)
+    # Distinct fragment H3 stays at index 4 (bond-breaking correspondence preserved!)
+    np.testing.assert_allclose(matched.positions[4], [1.1, 2.1, 2.5], atol=1e-12)
+
+    # Identical fragments (e.g. H2* -> 2H*) ARE allowed to swap whole fragments when shorter
+    is_h2 = Atoms(
+        "CuHH",
+        positions=[[0.0, 0.0, 0.0], [1.0, 2.0, 2.0], [3.0, 2.0, 2.0]],
+        cell=[15.0, 15.0, 15.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    is_h2.set_array("atom_tags", np.array([0, 1, 1]))
+    fs_h2 = is_h2.copy()
+    fs_h2.set_positions([[0.0, 0.0, 0.0], [3.2, 2.0, 2.0], [0.8, 2.0, 2.0]])
+    matched_h2, sav_h2 = match_identical_adsorbate_atoms(
+        is_h2, fs_h2, fragment_groups=[[1], [2]]
+    )
+    assert sav_h2 > 3.0
+    np.testing.assert_allclose(matched_h2.positions[1], [0.8, 2.0, 2.0], atol=1e-12)
+    np.testing.assert_allclose(matched_h2.positions[2], [3.2, 2.0, 2.0], atol=1e-12)
+
+
+def test_neb_dimer_curvature_irc_and_barrierless_validation():
+    """Verify default neb_dimer + curvature + batched IRC validation & barrierless guard."""
+
+    class DoubleWellOrDownhillModel(ModelInterface):
+        def __init__(self, downhill: bool = False):
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float32
+            self._compute_stress = False
+            self._compute_forces = True
+            self._memory_scales_with = "n_atoms"
+            self.downhill = downhill
+
+        def forward(self, state: ts.SimState, **kwargs) -> dict[str, torch.Tensor]:
+            pos = state.positions.detach().clone().requires_grad_(True)
+            e_list = []
+            for s in range(state.n_systems):
+                p = pos[state.system_idx == s]
+                x, y, z = p[1, 0], p[1, 1], p[1, 2]
+                if self.downhill:
+                    e = -1.5 * x + 2.0 * (y - 5.0) ** 2 + 2.0 * (z - 5.0) ** 2
+                else:
+                    # Exact minima at x = 4.0 and x = 6.0 (E=0), saddle at x = 5.0 (E=1.0, C=-4.0)
+                    dx = x - 5.0
+                    e = (dx * dx - 1.0) ** 2 + 3.0 * (y - 5.0) ** 2 + 3.0 * (z - 5.0) ** 2
+                e_list.append(e)
+            E = torch.stack(e_list)
+            F = -torch.autograd.grad(E.sum(), pos, create_graph=False)[0]
+            return {"energy": E.detach(), "forces": F.detach()}
+
+    surface = _make_test_slab()
+    surface.energy = 0.0
+
+    # 1. Genuine barrier reaction (x=4 -> x=6, saddle at x=5 with E=1.0, C=-4.0)
+    rxn_bar = _make_neb_reaction(surface)
+    rxn_bar.is_atoms = Atoms(
+        "CuH",
+        positions=[[0.0, 0.0, 0.0], [4.0, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    rxn_bar.fs_atoms = Atoms(
+        "CuH",
+        positions=[[0.0, 0.0, 0.0], [6.0, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+
+    ev_bar = TorchSimEvaluator(
+        model=DoubleWellOrDownhillModel(downhill=False),
+        autobatch=False,
+        num_images=5,
+        ts_method="neb_dimer",
+        verify_irc=True,
+        regenerate_failed_endpoints=False,
+    )
+    ev_bar(rxn_bar, reuse_states=True)
+    v = rxn_bar.ts_validation
+    assert v is not None
+    assert v["status"] == "verified"
+    assert v["is_verified"] is True
+    assert rxn_bar.is_ts_verified is True
+    assert v["converged"] is True
+    assert v["fmax"] < 0.05
+    assert v["curvature"] == pytest.approx(-4.0, abs=0.1)
+    assert v["irc_connected"] is True
+    assert v["failure_reasons"] == []
+    assert rxn_bar.ts_atoms is not None
+    assert rxn_bar.ts_atoms.positions[1, 0] == pytest.approx(5.0, abs=0.02)
+    assert max(rxn_bar.neb_energies) == pytest.approx(1.0, abs=0.01)
+
+    # 2. Barrierless downhill reaction -> barrierless_candidate
+    rxn_bl = _make_neb_reaction(surface)
+    rxn_bl.is_atoms = rxn_bar.is_atoms.copy()
+    rxn_bl.fs_atoms = rxn_bar.fs_atoms.copy()
+    ev_bl = TorchSimEvaluator(
+        model=DoubleWellOrDownhillModel(downhill=True),
+        autobatch=False,
+        num_images=5,
+        ts_method="neb_dimer",
+        verify_irc=True,
+        regenerate_failed_endpoints=False,
+    )
+    ev_bl(rxn_bl, reuse_states=True)
+    v_bl = rxn_bl.ts_validation
+    assert v_bl["status"] == "barrierless_candidate"
+    assert v_bl["is_verified"] is True
+    assert rxn_bl.is_ts_verified is True
+
+    # 3. Hybrid mode (variable-spring CI-NEB -> Dimer only for unconverged)
+    rxn_hyb = _make_neb_reaction(surface)
+    rxn_hyb.is_atoms = rxn_bar.is_atoms.copy()
+    rxn_hyb.fs_atoms = rxn_bar.fs_atoms.copy()
+    ev_hyb = TorchSimEvaluator(
+        model=DoubleWellOrDownhillModel(downhill=False),
+        autobatch=False,
+        num_images=5,
+        ts_method="hybrid",
+        verify_irc=True,
+        regenerate_failed_endpoints=False,
+    )
+    ev_hyb(rxn_hyb, reuse_states=True)
+    assert rxn_hyb.ts_validation["status"] == "verified"
+    assert rxn_hyb.is_ts_verified is True
+
+
+def test_unverified_reaction_cfd_export_guard_and_io_roundtrip():
+    """Unverified NEB reactions are excluded from CFD export by default and IO preserves ts_validation."""
+    from care.evaluators.torchsim import (
+        filter_verified_reactions,
+        is_reaction_ts_verified,
+        summarize_ts_validation,
+    )
+    from care.io.reaction import reaction_from_dict, reaction_to_dict
+
+    surface = _make_test_slab()
+    surface.energy = 0.0
+
+    r_ok = _make_neb_reaction(surface)
+    r_ok.e_ts = 1.2
+    r_ok.ts_atoms = r_ok.is_atoms.copy()
+    r_ok.ts_validation = {
+        "status": "verified",
+        "is_verified": True,
+        "fmax": 0.031,
+        "curvature": -4.2,
+        "irc_connected": True,
+        "failure_reasons": [],
+    }
+
+    r_bad = _make_neb_reaction(surface)
+    r_bad.e_ts = 4.9
+    r_bad.ts_validation = {
+        "status": "unverified",
+        "is_verified": False,
+        "fmax": 0.85,
+        "curvature": 0.2,
+        "irc_connected": False,
+        "failure_reasons": ["force_not_converged", "curvature_not_negative", "irc_not_connected"],
+    }
+
+    assert is_reaction_ts_verified(r_ok) is True
+    assert is_reaction_ts_verified(r_bad) is False
+    assert filter_verified_reactions([r_ok, r_bad]) == [r_ok]
+    assert summarize_ts_validation([r_ok, r_bad]) == {
+        "total_neb": 2,
+        "verified": 1,
+        "barrierless_candidate": 0,
+        "unverified": 1,
+        "failed": 0,
+        "not_validated": 0,
+    }
+
+    # ReactionNetwork export guard excludes r_bad when require_verified_ts=True (default)
+    crn = ReactionNetwork(reactions=[r_ok], surface=surface)
+    crn.reactions.append(r_bad)
+    exported = crn.export_verified_kinetics_dict(require_verified_ts=True)
+    assert len(exported["reactions"]) == 1
+    assert len(exported["excluded_unverified_reactions"]) == 1
+    assert exported["excluded_unverified_reactions"][0]["ts_validation"]["status"] == "unverified"
+    assert exported["summary"]["verified"] == 1
+    assert exported["summary"]["unverified"] == 1
+
+    # IO round-trip preserves ts_atoms and ts_validation cleanly
+    d = reaction_to_dict(r_ok)
+    registry = {inter.code: inter for inter in list(r_ok.reactants) + list(r_ok.products)}
+    d["components"] = [[i["code"] for i in comp] for comp in d["components"]]
+    r_loaded = reaction_from_dict(d, registry)
+    assert r_loaded.ts_validation == r_ok.ts_validation
+    assert r_loaded.ts_atoms is not None
+    assert r_loaded.is_ts_verified is True

@@ -13,6 +13,7 @@ from care.constants import BOND_TYPES
 
 from copy import deepcopy
 
+from ase import Atoms
 from ase.optimize import BFGS
 import networkx as nx
 import numpy as np
@@ -640,10 +641,66 @@ def _prepare_split_context(
     direction = vector / np.linalg.norm(vector)
     return {
         "split_atoms": split_atoms,
+        "base_split_atoms": deepcopy(split_atoms),
+        "joined_atoms": deepcopy(joined_atoms),
         "atoms_to_move": atoms_to_move,
+        "node_indices_B": node_indices_B,
+        "node_indices_C": node_indices_C,
+        "bond_indices": (u, v),
+        "target_nx_signature": target_nx_signature,
+        "is_nx_signature": connectivity_signature(extract_adsorbate(joined_graph)),
         "direction": direction,
         "atom_tags_array": atom_tags_array,
     }
+
+
+def _split_graph_matches_target(
+    split_graph: nx.Graph, target_nx_signature: tuple
+) -> bool:
+    """Return True iff the relaxed split state is fragmented AND matches target connectivity."""
+    if not is_adsorbate_fragmented(split_graph):
+        return False
+    try:
+        ads_graph = extract_adsorbate(split_graph)
+        return connectivity_signature(ads_graph) == target_nx_signature
+    except Exception:
+        return False
+
+
+def _generate_azimuthal_split_candidates(
+    ctx: dict,
+    dx: float,
+    *,
+    n_azimuths: int = 6,
+    azimuth_offset_deg: float = 0.0,
+) -> list[Atoms]:
+    """Generate ``n_azimuths`` in-plane rotated split-state candidates from ``ctx``."""
+    base = ctx.get("base_split_atoms", ctx["split_atoms"])
+    atoms_to_move = ctx["atoms_to_move"]
+    base_dir = np.asarray(ctx["direction"], dtype=np.float64)
+    norm_xy = float(np.hypot(base_dir[0], base_dir[1]))
+    if norm_xy < 1e-8:
+        base_dir = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    else:
+        base_dir = np.array([base_dir[0] / norm_xy, base_dir[1] / norm_xy, 0.0], dtype=np.float64)
+
+    candidates: list[Atoms] = []
+    for k in range(max(1, int(n_azimuths))):
+        theta = np.deg2rad(azimuth_offset_deg + (360.0 * k) / max(1, int(n_azimuths)))
+        c_th, s_th = float(np.cos(theta)), float(np.sin(theta))
+        rot_dir = np.array(
+            [
+                c_th * base_dir[0] - s_th * base_dir[1],
+                s_th * base_dir[0] + c_th * base_dir[1],
+                0.0,
+            ],
+            dtype=np.float64,
+        )
+        cand = deepcopy(base)
+        cand.positions[atoms_to_move] += float(dx) * rot_dir
+        cand.wrap()
+        candidates.append(cand)
+    return candidates
 
 
 def _generate_split_state(
@@ -670,8 +727,33 @@ def _generate_split_state(
     increment = 0
 
     opt_class = getattr(evaluator, 'optimizer_class', BFGS)
+    fallback_fragmented = None
     while True:
         if increment >= 3.0:
+            # Try multi-azimuth fallback before giving up
+            dx_base = float(getattr(evaluator, "dx", 1.5))
+            for cand in _generate_azimuthal_split_candidates(
+                ctx, dx_base + 0.5, n_azimuths=6, azimuth_offset_deg=30.0
+            ):
+                if hasattr(evaluator, "_eval_atoms"):
+                    evaluator._eval_atoms(cand)
+                else:
+                    evaluator._assign_calculator(cand)
+                    opt = opt_class(cand, logfile=getattr(evaluator, 'logfile', None))
+                    opt.run(
+                        fmax=getattr(evaluator, 'fmax', 0.05),
+                        steps=getattr(evaluator, 'max_steps', 100),
+                    )
+                empty_cache()
+                cand_graph = atoms_to_graph(cand, atom_tags_array, surface_order=-1, filter=False)
+                if _split_graph_matches_target(cand_graph, target_nx_signature):
+                    cand.calc = None
+                    return cand, cand_graph
+                if fallback_fragmented is None and is_adsorbate_fragmented(cand_graph):
+                    cand.calc = None
+                    fallback_fragmented = (cand, cand_graph)
+            if fallback_fragmented is not None:
+                return fallback_fragmented
             print(f"{repr_hr}: Maximum increment reached ({increment}); displacement vector: {direction}")
             return None, None
 
@@ -687,8 +769,12 @@ def _generate_split_state(
         empty_cache()
 
         split_graph = atoms_to_graph(split_atoms, atom_tags_array, surface_order=-1, filter=False)
-        if is_adsorbate_fragmented(split_graph):
+        if _split_graph_matches_target(split_graph, target_nx_signature):
             split_atoms.calc = None
             return split_atoms, split_graph
+        if fallback_fragmented is None and is_adsorbate_fragmented(split_graph):
+            fb_copy = deepcopy(split_atoms)
+            fb_copy.calc = None
+            fallback_fragmented = (fb_copy, split_graph)
 
         increment += 0.5

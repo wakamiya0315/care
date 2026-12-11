@@ -24,7 +24,8 @@ class ElementaryReaction:
         "_repr_str", "extra_intermediates",
         "neb_images", "neb_energies",
         "is_graph", "ts_graph", "fs_graph",
-        "is_atoms", "fs_atoms", "_code", "_repr_hr", "_catalyst", "requires_neb", "_e_ts", 
+        "is_atoms", "ts_atoms", "fs_atoms", "ts_validation",
+        "_code", "_repr_hr", "_catalyst", "requires_neb", "_e_ts",
         "_e_is", "_e_fs", "_e_rxn", "_e_act"
     )
     r_types: list[str] = R_TYPES
@@ -55,7 +56,9 @@ class ElementaryReaction:
         self.ts_graph = None
         self.fs_graph = None
         self.is_atoms = None
+        self.ts_atoms = None
         self.fs_atoms = None
+        self.ts_validation = None
         self.extra_intermediates = {}
 
         self._catalyst = None
@@ -74,6 +77,15 @@ class ElementaryReaction:
     def products(self):
         return self.components[1] if self.components else []
     
+    @property
+    def is_ts_verified(self) -> bool:
+        """Whether this reaction's transition state passed validation (or requires no NEB)."""
+        if not self.requires_neb:
+            return True
+        if isinstance(self.ts_validation, dict):
+            return bool(self.ts_validation.get("is_verified", False))
+        return False
+
     @property
     def catalyst(self):
         return self._catalyst
