@@ -805,6 +805,13 @@ class ReactionNetwork(nx.DiGraph):
                     counts["unverified"] += 1
         return counts
 
+    def export_mechanism_yaml(self, path, *, main_mechanism_yaml, **kwargs) -> dict:
+        """Write a Cantera-compatible catalyst mechanism YAML; see
+        :func:`care.crn.mechanism_export.export_mechanism_yaml` for the method and options."""
+        from care.crn.mechanism_export import export_mechanism_yaml
+
+        return export_mechanism_yaml(self, path, main_mechanism_yaml=main_mechanism_yaml, **kwargs)
+
     def export_verified_kinetics_dict(
         self,
         *,
