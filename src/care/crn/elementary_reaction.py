@@ -24,7 +24,7 @@ class ElementaryReaction:
         "_repr_str", "extra_intermediates",
         "neb_images", "neb_energies",
         "is_graph", "ts_graph", "fs_graph",
-        "is_atoms", "ts_atoms", "fs_atoms", "ts_validation",
+        "is_atoms", "ts_atoms", "fs_atoms", "ts_validation", "thermo",
         "_code", "_repr_hr", "_catalyst", "requires_neb", "_e_ts",
         "_e_is", "_e_fs", "_e_rxn", "_e_act"
     )
@@ -59,6 +59,7 @@ class ElementaryReaction:
         self.ts_atoms = None
         self.fs_atoms = None
         self.ts_validation = None
+        self.thermo = None
         self.extra_intermediates = {}
 
         self._catalyst = None
@@ -85,6 +86,35 @@ class ElementaryReaction:
         if isinstance(self.ts_validation, dict):
             return bool(self.ts_validation.get("is_verified", False))
         return False
+
+    def get_thermodynamics(
+        self,
+        T: Optional[float] = None,
+        *,
+        low_freq_cutoff_cm1: Optional[float] = None,
+    ) -> Optional[dict]:
+        """Return local-slab electronic & Gibbs free-energy thermodynamics at ``T`` (K).
+
+        Returns a dictionary containing ``E_is``, ``E_fs``, ``E_ts``,
+        ``dE`` (``E_fs - E_is``), ``dE_act`` (``E_ts - E_is``), ``dE_act_rev``,
+        and (when vibrational frequencies are available) ``G_is``, ``G_fs``,
+        ``G_ts``, ``dG`` (``G_fs - G_is``), ``dG_act`` (``G_ts - G_is``),
+        ``dG_act_rev``, ``K_eq``, ``k_fwd``, ``k_rev``, ZPE, enthalpy, and
+        entropy contributions.
+        """
+        if not isinstance(self.thermo, dict):
+            return None
+        if T is None and low_freq_cutoff_cm1 is None:
+            return deepcopy(self.thermo)
+        from care.evaluators.torchsim.vibrations import reevaluate_reaction_thermo
+
+        target_T = float(self.thermo.get("T", 298.15)) if T is None else float(T)
+        return reevaluate_reaction_thermo(
+            self.thermo,
+            T=target_T,
+            low_freq_cutoff_cm1=low_freq_cutoff_cm1,
+            use_stored_cutoff_if_none=(low_freq_cutoff_cm1 is None),
+        )
 
     @property
     def catalyst(self):
@@ -390,6 +420,10 @@ class ElementaryReaction:
         self._e_is, self._e_fs = self._e_fs, self._e_is
         if self._e_rxn is not None:
             self._e_rxn = -self._e_rxn
+        if isinstance(self.thermo, dict):
+            from care.evaluators.torchsim.vibrations import reverse_reaction_thermo
+
+            self.thermo = reverse_reaction_thermo(self.thermo)
 
     def bb_order(self):
         """

@@ -48,11 +48,17 @@ evaluator = TorchSimEvaluator(
     interpolation_method="idpp",    # default batched GPU/CPU IDPP (supports heterogeneous image counts)
     num_images="auto",              # default: spacing <= 0.8 A, clamped to odd [7, 11]
     var_spring_range=(0.5, 5.0),    # default Henkelman (2000) energy-weighted variable spring
+    compute_vibrations=True,        # default: batched adsorbate-only FD vibrations (delta=0.005 A)
+    vib_states="all",               # compute IS, FS, TS vibrations for dG, dG_act, K_eq, k_fwd/k_rev
+    vib_temperature=298.15,         # default reference T (K); re-evaluate at any T via rxn.get_thermodynamics(T)
+    vib_low_freq_cutoff_cm1=50.0,   # quasi-harmonic low-frequency floor (None for pure harmonic)
     autobatch=True,
     max_memory_padding=0.7,
 )
+# Re-evaluate Gibbs free energies & TST rate constants at arbitrary temperature without re-running the MLIP:
+# thermo_573 = rxn.get_thermodynamics(T=573.15)  # dE, dG, dE_act, dG_act, K_eq, k_fwd, k_rev
 # Export only validated reactions for downstream MKM/CFD:
-# kinetics = crn.export_verified_kinetics_dict(require_verified_ts=True)
+# kinetics = crn.export_verified_kinetics_dict(T=573.15, require_verified_ts=True)
 ```
 
 **Python compatibility:** FairChem v1 currently supports Python 3.12 only. Its

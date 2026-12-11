@@ -808,6 +808,8 @@ class ReactionNetwork(nx.DiGraph):
     def export_verified_kinetics_dict(
         self,
         *,
+        T: Optional[float] = None,
+        low_freq_cutoff_cm1: Optional[float] = None,
         require_verified_ts: bool = True,
         include_barrierless: bool = True,
         include_non_neb: bool = True,
@@ -817,9 +819,26 @@ class ReactionNetwork(nx.DiGraph):
         When ``require_verified_ts=True`` (default), unverified NEB reactions are
         excluded from ``reactions`` and listed separately under
         ``excluded_unverified_reactions`` with their diagnostic failure reasons.
+        If ``T`` (K) is provided, local-slab free energies (``dG``, ``dG_act``,
+        ``K_eq``, ``k_fwd``, ``k_rev``) are evaluated at ``T`` from stored
+        vibrational frequencies.
         """
         exported: list[dict] = []
         excluded: list[dict] = []
+        verified_reprs: set[str] = set()
+        for rxn in self.reactions:
+            val = getattr(rxn, "ts_validation", None)
+            is_ver = rxn.is_ts_verified
+            if (
+                rxn.requires_neb
+                and not include_barrierless
+                and isinstance(val, dict)
+                and val.get("status") == "barrierless_candidate"
+            ):
+                is_ver = False
+            if is_ver:
+                verified_reprs.add(rxn.repr_hr)
+
         for idx, rxn in enumerate(self.reactions):
             val = getattr(rxn, "ts_validation", None)
             is_verified = rxn.is_ts_verified
@@ -834,6 +853,10 @@ class ReactionNetwork(nx.DiGraph):
             if not rxn.requires_neb and not include_non_neb:
                 continue
 
+            thermo_data = rxn.get_thermodynamics(
+                T=T, low_freq_cutoff_cm1=low_freq_cutoff_cm1
+            )
+
             entry = {
                 "index": idx,
                 "reaction": rxn.repr_hr,
@@ -845,15 +868,18 @@ class ReactionNetwork(nx.DiGraph):
                 "e_ts": rxn.e_ts,
                 "e_rxn": rxn.e_rxn,
                 "e_act": rxn.e_act,
+                "thermo": thermo_data,
                 "ts_validation": dict(val) if isinstance(val, dict) else None,
             }
             if require_verified_ts and rxn.requires_neb and not is_verified:
+                entry["has_verified_duplicate_step"] = rxn.repr_hr in verified_reprs
                 excluded.append(entry)
             else:
                 exported.append(entry)
 
         return {
             "summary": self.get_ts_validation_summary(),
+            "temperature_K": T,
             "require_verified_ts": bool(require_verified_ts),
             "reactions": exported,
             "excluded_unverified_reactions": excluded,

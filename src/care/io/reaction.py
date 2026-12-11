@@ -34,6 +34,7 @@ def reaction_to_dict(rxn: "ElementaryReaction") -> dict:
         "ts_atoms": serialize_complex_data(getattr(rxn, "ts_atoms", None)),
         "fs_atoms": serialize_complex_data(rxn.fs_atoms),
         "ts_validation": getattr(rxn, "ts_validation", None),
+        "thermo": getattr(rxn, "thermo", None),
     }
 
 def reaction_from_dict(data: dict, registry: dict) -> ElementaryReaction:
@@ -74,6 +75,7 @@ def reaction_from_dict(data: dict, registry: dict) -> ElementaryReaction:
     rxn.ts_atoms = deserialize_complex_data(data.get("ts_atoms"))
     rxn.fs_atoms = deserialize_complex_data(data.get("fs_atoms"))
     rxn.ts_validation = data.get("ts_validation")
+    rxn.thermo = data.get("thermo")
     
     # Restore extra intermediates
     extra_codes = data.get("extra_intermediates_codes", [])

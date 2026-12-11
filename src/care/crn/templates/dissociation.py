@@ -703,6 +703,73 @@ def _generate_azimuthal_split_candidates(
     return candidates
 
 
+def _generate_surface_snapped_split_candidates(
+    ctx: dict,
+    dx: float,
+    *,
+    n_azimuths: int = 6,
+    azimuth_offset_deg: float = 15.0,
+    stay_height: float = 1.6,
+    move_height: float = 1.6,
+) -> list[Atoms]:
+    """Generate split candidates with fragments placed close to the catalyst surface.
+
+    Useful when the initial state is physisorbed far above the slab (e.g.
+    ``z_min > 2.5 A`` above top slab layer) so standard horizontal shifting leaves
+    the stationary fragment floating and prone to recombination/rearrangement
+    during relaxation.
+    """
+    joined = ctx["joined_atoms"]
+    atoms_to_move = list(ctx["atoms_to_move"])
+    node_B = list(ctx["node_indices_B"])
+    node_C = list(ctx["node_indices_C"])
+    stay_atoms = node_B if set(atoms_to_move) == set(node_C) else node_C
+    atom_tags = np.asarray(ctx["atom_tags_array"])
+    slab_ids = [int(i) for i, t in enumerate(atom_tags) if int(t) == 0]
+    if not slab_ids:
+        return _generate_azimuthal_split_candidates(
+            ctx, dx, n_azimuths=n_azimuths, azimuth_offset_deg=azimuth_offset_deg
+        )
+
+    z_max = float(np.max(joined.positions[slab_ids, 2]))
+    base = deepcopy(joined)
+    if stay_atoms:
+        stay_min_z = float(np.min(base.positions[stay_atoms, 2]))
+        target_stay_z = z_max + float(stay_height)
+        if stay_min_z > target_stay_z:
+            base.positions[stay_atoms, 2] -= stay_min_z - target_stay_z
+    if atoms_to_move:
+        move_min_z = float(np.min(base.positions[atoms_to_move, 2]))
+        base.positions[atoms_to_move, 2] += (z_max + float(move_height)) - move_min_z
+
+    base_dir = np.asarray(ctx["direction"], dtype=np.float64)
+    norm_xy = float(np.hypot(base_dir[0], base_dir[1]))
+    if norm_xy < 1e-8:
+        base_dir = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    else:
+        base_dir = np.array(
+            [base_dir[0] / norm_xy, base_dir[1] / norm_xy, 0.0], dtype=np.float64
+        )
+
+    candidates: list[Atoms] = []
+    for k in range(max(1, int(n_azimuths))):
+        theta = np.deg2rad(azimuth_offset_deg + (360.0 * k) / max(1, int(n_azimuths)))
+        c_th, s_th = float(np.cos(theta)), float(np.sin(theta))
+        rot_dir = np.array(
+            [
+                c_th * base_dir[0] - s_th * base_dir[1],
+                s_th * base_dir[0] + c_th * base_dir[1],
+                0.0,
+            ],
+            dtype=np.float64,
+        )
+        cand = deepcopy(base)
+        cand.positions[atoms_to_move] += float(dx) * rot_dir
+        cand.wrap()
+        candidates.append(cand)
+    return candidates
+
+
 def _generate_split_state(
     joined_species: AdsorbedSpecies, 
     target_nx_signature: tuple, 

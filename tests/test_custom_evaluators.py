@@ -610,6 +610,9 @@ def test_cached_endpoint_neb_exact_parity_and_eval_reduction():
         autobatch=True,
         max_memory_scaler=60.0,
         cache_neb_endpoints=False,
+        verify_barrierless_dense=False,
+        verify_irc=False,
+        compute_vibrations=False,
         num_images=3,
         climb=True,
         k=0.1,
@@ -621,6 +624,9 @@ def test_cached_endpoint_neb_exact_parity_and_eval_reduction():
         autobatch=True,
         max_memory_scaler=60.0,
         cache_neb_endpoints=True,
+        verify_barrierless_dense=False,
+        verify_irc=False,
+        compute_vibrations=False,
         num_images=3,
         climb=True,
         k=0.1,
@@ -1155,7 +1161,9 @@ def test_neb_dimer_curvature_irc_and_barrierless_validation():
     v_bl = rxn_bl.ts_validation
     assert v_bl["status"] == "barrierless_candidate"
     assert v_bl["is_verified"] is True
+    assert v_bl["barrierless_dense_checked"] is True
     assert rxn_bl.is_ts_verified is True
+    assert rxn_bl.thermo is not None and rxn_bl.thermo["is_barrierless"] is True
 
     # 3. Hybrid mode (variable-spring CI-NEB -> Dimer only for unconverged)
     rxn_hyb = _make_neb_reaction(surface)
@@ -1239,3 +1247,267 @@ def test_unverified_reaction_cfd_export_guard_and_io_roundtrip():
     assert r_loaded.ts_validation == r_ok.ts_validation
     assert r_loaded.ts_atoms is not None
     assert r_loaded.is_ts_verified is True
+
+
+# ---------------------------------------------------------------------------
+# CARE v5: Batched adsorbate vibrations, rxn.thermo, 2nd-order saddle guard,
+#          barrierless dense check, surface-snapped splits, enhanced IRC
+# ---------------------------------------------------------------------------
+
+
+def test_v5_batched_vibrations_matches_ase_harmonic_and_rxn_thermo():
+    """Verify batched FD Hessian frequencies, ASE HarmonicThermo match, and rxn.thermo API."""
+    from ase.thermochemistry import HarmonicThermo
+    from care.evaluators.torchsim.vibrations import (
+        CM1_TO_EV,
+        HESSIAN_EIGVAL_TO_CM1,
+        compute_state_thermo,
+    )
+    from care.io.reaction import reaction_from_dict, reaction_to_dict
+
+    class AsymmetricDoubleWellModel(ModelInterface):
+        """IS at x=4 (E=0, kx=8), TS at x=5 (E=1, kx=-4), FS at x=6 (E=0, kx=8); ky=6, kz=10."""
+
+        def __init__(self):
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_stress = False
+            self._compute_forces = True
+            self._memory_scales_with = "n_atoms"
+
+        def forward(self, state: ts.SimState, **kwargs) -> dict[str, torch.Tensor]:
+            pos = state.positions.detach().clone().requires_grad_(True)
+            e_list = []
+            for s in range(state.n_systems):
+                p = pos[state.system_idx == s]
+                x, y, z = p[1, 0], p[1, 1], p[1, 2]
+                dx = x - 5.0
+                # Asymmetric tilt +0.1*(x-4) breaks IS/FS degeneracy so dE != 0
+                e = (
+                    (dx * dx - 1.0) ** 2
+                    + 3.0 * (y - 5.0) ** 2
+                    + 5.0 * (z - 5.0) ** 2
+                )
+                e_list.append(e)
+            E = torch.stack(e_list)
+            F = -torch.autograd.grad(E.sum(), pos, create_graph=False)[0]
+            return {"energy": E.detach(), "forces": F.detach()}
+
+    surface = _make_test_slab()
+    surface.energy = 0.0
+    rxn = _make_neb_reaction(surface)
+    rxn.is_atoms = Atoms(
+        "CuH",
+        positions=[[0.0, 0.0, 0.0], [4.0, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    rxn.is_atoms.set_array("atom_tags", np.array([0, 1]))
+    rxn.fs_atoms = Atoms(
+        "CuH",
+        positions=[[0.0, 0.0, 0.0], [6.0, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    rxn.fs_atoms.set_array("atom_tags", np.array([0, 1]))
+
+    ev = TorchSimEvaluator(
+        model=AsymmetricDoubleWellModel(),
+        autobatch=False,
+        num_images=5,
+        ts_method="neb_dimer",
+        verify_irc=True,
+        regenerate_failed_endpoints=False,
+        compute_vibrations=True,
+        vib_states="all",
+        vib_delta=0.005,
+        vib_temperature=298.15,
+        vib_low_freq_cutoff_cm1=50.0,
+    )
+    assert ev.vib_delta == pytest.approx(0.005)
+    assert ev.compute_vibrations is True
+    assert ev.vib_states == "all"
+
+    ev(rxn, reuse_states=True)
+    v = rxn.ts_validation
+    assert v["status"] == "verified"
+    assert v["is_verified"] is True
+    assert v["vib_checked"] is True
+    assert v["is_first_order_saddle"] is True
+    assert v["is_higher_order_saddle"] is False
+    assert v["irc_converged"] is True
+    assert v["irc_is_rmsd_A"] is not None and v["irc_is_rmsd_A"] < 0.1
+    assert v["irc_fs_rmsd_A"] is not None and v["irc_fs_rmsd_A"] < 0.1
+    assert v["irc_site_shifted"] is False
+
+    # Analytical eigenvalues for H (mass m_H):
+    # IS/FS: k = [6, 8, 10] eV/A^2; TS: k = [-4, 6, 10] eV/A^2
+    m_H = float(rxn.is_atoms.get_masses()[1])
+    expected_is = np.sort([np.sqrt(k / m_H) * HESSIAN_EIGVAL_TO_CM1 for k in (6.0, 8.0, 10.0)])
+    expected_ts = np.sort(
+        [
+            -np.sqrt(4.0 / m_H) * HESSIAN_EIGVAL_TO_CM1,
+            np.sqrt(6.0 / m_H) * HESSIAN_EIGVAL_TO_CM1,
+            np.sqrt(10.0 / m_H) * HESSIAN_EIGVAL_TO_CM1,
+        ]
+    )
+    th = rxn.thermo
+    assert th is not None
+    assert th["reference"] == "local_neb_slab"
+    np.testing.assert_allclose(th["states"]["is"]["freqs_cm1"], expected_is, rtol=1e-3)
+    np.testing.assert_allclose(th["states"]["ts"]["freqs_cm1"], expected_ts, rtol=2e-3)
+
+    # Exact numerical agreement with ASE HarmonicThermo
+    st_harm = compute_state_thermo(
+        th["states"]["is"]["freqs_cm1"], E_elec=-10.0, T=500.0, low_freq_cutoff_cm1=None
+    )
+    ase_ht = HarmonicThermo(
+        vib_energies=np.asarray(th["states"]["is"]["freqs_cm1"]) * CM1_TO_EV,
+        potentialenergy=-10.0,
+    )
+    assert st_harm["ZPE"] == pytest.approx(ase_ht.get_ZPE_correction(), abs=1e-10)
+    assert st_harm["H"] == pytest.approx(ase_ht.get_internal_energy(500.0, verbose=False), abs=1e-10)
+    assert st_harm["S_vib"] == pytest.approx(ase_ht.get_entropy(500.0, verbose=False), abs=1e-10)
+    assert st_harm["G"] == pytest.approx(ase_ht.get_helmholtz_energy(500.0, verbose=False), abs=1e-10)
+
+    # Local-slab reaction & activation energies and thermodynamic consistency k_fwd / k_rev == K_eq
+    assert th["dE"] == pytest.approx(th["E_fs"] - th["E_is"], abs=1e-10)
+    assert th["dE_act"] == pytest.approx(th["E_ts"] - th["E_is"], abs=1e-10)
+    assert th["dG"] == pytest.approx(th["G_fs"] - th["G_is"], abs=1e-10)
+    assert th["dG_act"] == pytest.approx(th["G_ts"] - th["G_is"], abs=1e-10)
+    assert th["dG_act_rev"] == pytest.approx(th["G_ts"] - th["G_fs"], abs=1e-10)
+    assert th["dZPE_act"] < 0.0  # TS loses 1 stretching mode relative to IS
+    assert th["k_fwd"] / th["k_rev"] == pytest.approx(th["K_eq"], rel=1e-9)
+
+    # Arbitrary-temperature re-evaluation without MLIP calls
+    th_573 = rxn.get_thermodynamics(T=573.15)
+    assert th_573["T"] == pytest.approx(573.15)
+    assert th_573["k_fwd"] > th["k_fwd"]
+    assert th_573["k_fwd"] / th_573["k_rev"] == pytest.approx(th_573["K_eq"], rel=1e-9)
+
+    # IO round-trip & export_verified_kinetics_dict(T=573.15) preserve thermo
+    d = reaction_to_dict(rxn)
+    registry = {inter.code: inter for inter in list(rxn.reactants) + list(rxn.products)}
+    d["components"] = [[i["code"] for i in comp] for comp in d["components"]]
+    r_loaded = reaction_from_dict(d, registry)
+    assert r_loaded.thermo["dG_act"] == pytest.approx(th["dG_act"], abs=1e-10)
+    assert r_loaded.get_thermodynamics(T=573.15)["dG_act"] == pytest.approx(
+        th_573["dG_act"], abs=1e-10
+    )
+
+    crn = ReactionNetwork(reactions=[rxn], surface=surface)
+    exp = crn.export_verified_kinetics_dict(T=573.15)
+    assert len(exp["reactions"]) == 1
+    assert exp["temperature_K"] == pytest.approx(573.15)
+    assert exp["reactions"][0]["thermo"]["dG_act"] == pytest.approx(th_573["dG_act"], abs=1e-10)
+
+    # Reversing reaction flips dE, dG, and swaps forward/reverse activation barriers
+    orig_dG = th["dG"]
+    orig_dG_act = th["dG_act"]
+    orig_dG_act_rev = th["dG_act_rev"]
+    rxn.reverse()
+    assert rxn.thermo["dG"] == pytest.approx(-orig_dG, abs=1e-10)
+    assert rxn.thermo["dG_act"] == pytest.approx(orig_dG_act_rev, abs=1e-10)
+    assert rxn.thermo["dG_act_rev"] == pytest.approx(orig_dG_act, abs=1e-10)
+
+
+def test_v5_higher_order_saddle_guard_and_barrierless_dense_check():
+    """2nd-order saddle (2 significant imag modes) is quarantined; barrierless gets dense-checked."""
+    from care.crn.templates.dissociation import _generate_surface_snapped_split_candidates
+
+    class SecondOrderSaddleModel(ModelInterface):
+        """Saddle with TWO negative curvatures at (5,5,5): kx=-4, ky=-1.5, kz=8."""
+
+        def __init__(self):
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_stress = False
+            self._compute_forces = True
+            self._memory_scales_with = "n_atoms"
+
+        def forward(self, state: ts.SimState, **kwargs) -> dict[str, torch.Tensor]:
+            pos = state.positions.detach().clone().requires_grad_(True)
+            e_list = []
+            for s in range(state.n_systems):
+                p = pos[state.system_idx == s]
+                x, y, z = p[1, 0], p[1, 1], p[1, 2]
+                dx = x - 5.0
+                dy = y - 5.0
+                # Exact 2nd-order saddle along x and y at y=5 (symmetric in y so Dimer stays on y=5)
+                e = (dx * dx - 1.0) ** 2 + 0.375 * (dy * dy - 1.0) ** 2 + 4.0 * (z - 5.0) ** 2
+                e_list.append(e)
+            E = torch.stack(e_list)
+            F = -torch.autograd.grad(E.sum(), pos, create_graph=False)[0]
+            return {"energy": E.detach(), "forces": F.detach()}
+
+    surface = _make_test_slab()
+    surface.energy = 0.0
+    rxn_2nd = _make_neb_reaction(surface)
+    rxn_2nd.is_atoms = Atoms(
+        "CuH",
+        positions=[[0.0, 0.0, 0.0], [4.0, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    rxn_2nd.is_atoms.set_array("atom_tags", np.array([0, 1]))
+    rxn_2nd.fs_atoms = Atoms(
+        "CuH",
+        positions=[[0.0, 0.0, 0.0], [6.0, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+        constraint=FixAtoms(indices=[0]),
+    )
+    rxn_2nd.fs_atoms.set_array("atom_tags", np.array([0, 1]))
+
+    ev_2nd = TorchSimEvaluator(
+        model=SecondOrderSaddleModel(),
+        autobatch=False,
+        num_images=5,
+        ts_method="neb_dimer",
+        verify_irc=False,
+        regenerate_failed_endpoints=False,
+        compute_vibrations=True,
+        vib_tighten_saddle=False,
+        vib_imag_tol_cm1=50.0,
+    )
+    ev_2nd(rxn_2nd, reuse_states=True)
+    v2 = rxn_2nd.ts_validation
+    assert v2["vib_checked"] is True
+    assert v2["is_higher_order_saddle"] is True
+    assert v2["n_significant_imag_ts"] == 2
+    assert "higher_order_saddle" in v2["failure_reasons"]
+    assert v2["status"] == "unverified"
+    assert v2["is_verified"] is False
+    assert rxn_2nd.is_ts_verified is False
+
+    # Surface-snapped split candidates pull floating physisorbed fragments down near z_max + 1.6 A
+    floating = Atoms(
+        "CuCuCOH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.5, 0.0, 0.0],
+            [1.0, 1.0, 3.5],  # C floating 3.5 A above slab
+            [1.0, 2.2, 3.6],  # O floating
+            [2.0, 1.0, 3.5],  # H floating
+        ],
+        cell=[10.0, 10.0, 20.0],
+        pbc=True,
+    )
+    ctx = {
+        "joined_atoms": floating,
+        "atoms_to_move": [4],
+        "node_indices_B": [2, 3],
+        "node_indices_C": [4],
+        "atom_tags_array": np.array([0, 0, 1, 1, 1]),
+        "direction": np.array([1.0, 0.0, 0.0]),
+    }
+    snapped = _generate_surface_snapped_split_candidates(ctx, dx=2.5, n_azimuths=6)
+    assert len(snapped) == 6
+    for cand in snapped:
+        assert float(np.min(cand.positions[[2, 3], 2])) == pytest.approx(1.6, abs=1e-6)
+        assert float(cand.positions[4, 2]) == pytest.approx(1.6, abs=1e-6)

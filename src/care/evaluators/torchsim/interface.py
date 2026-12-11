@@ -33,6 +33,7 @@ from care.crn.templates.dissociation import (
     BondFormation,
     _build_fragment_nx,
     _generate_azimuthal_split_candidates,
+    _generate_surface_snapped_split_candidates,
     _prepare_split_context,
     _split_graph_matches_target,
 )
@@ -53,6 +54,12 @@ from care.evaluators.torchsim.idpp import (
     interpolate_idpp_batched,
     match_identical_adsorbate_atoms,
     unwrap_fs_to_is,
+)
+from care.evaluators.torchsim.vibrations import (
+    build_fd_displacements,
+    compute_reaction_thermo,
+    get_adsorbate_vib_indices,
+    hessian_from_fd_forces,
 )
 
 try:
@@ -311,13 +318,30 @@ class TorchSimEvaluator(UniversalEvaluator):
         curvature_tol: float = 0.05,
         barrier_tol: float = 0.02,
         hungarian_matching: bool = True,
+        hungarian_wide_fallback: bool = True,
         barrierless_guard: bool = True,
+        verify_barrierless_dense: bool = True,
+        barrierless_dense_images: int = 15,
+        barrierless_dense_tol: float = 0.05,
         verify_irc: bool = True,
         irc_disp: float = 0.15,
         irc_max_steps: int = 80,
         irc_fmax: Optional[float] = None,
+        irc_fire2_fallback: bool = True,
+        irc_fallback_max_steps: int = 120,
+        irc_site_shift_tol: float = 0.75,
         regenerate_failed_endpoints: bool = True,
         regen_azimuths: int = 6,
+        compute_vibrations: bool = True,
+        vib_states: str = "all",
+        vib_delta: float = 0.005,
+        vib_temperature: float = 298.15,
+        vib_low_freq_cutoff_cm1: Optional[float] = 50.0,
+        vib_imag_tol_cm1: float = 50.0,
+        vib_tighten_saddle: bool = True,
+        vib_tighten_fmax: float = 0.015,
+        vib_tighten_max_steps: int = 80,
+        vib_include_unverified: bool = False,
         memory_scales_with: Optional[str] = None,
         cutoff: Optional[float] = None,
         max_memory_scaler: Optional[float] = None,
@@ -399,6 +423,17 @@ class TorchSimEvaluator(UniversalEvaluator):
             )
         else:
             var_spring_val = None
+        vib_states_norm = str(vib_states).strip().lower()
+        if vib_states_norm not in {"all", "ts", "none"}:
+            raise ValueError(
+                f"Unsupported vib_states '{vib_states}'. Choose from 'all', 'ts', 'none'."
+            )
+        if not (math.isfinite(vib_delta) and vib_delta > 0.0):
+            raise ValueError(f"vib_delta must be finite and positive, got {vib_delta}.")
+        if not (math.isfinite(vib_temperature) and vib_temperature >= 0.0):
+            raise ValueError(
+                f"vib_temperature must be finite and >= 0 K, got {vib_temperature}."
+            )
 
         opt_str = optimizer.name if isinstance(optimizer, Optimizer) else str(optimizer)
         super().__init__(
@@ -438,13 +473,34 @@ class TorchSimEvaluator(UniversalEvaluator):
         self.curvature_tol = float(curvature_tol)
         self.barrier_tol = float(barrier_tol)
         self.hungarian_matching = bool(hungarian_matching)
+        self.hungarian_wide_fallback = bool(hungarian_wide_fallback)
         self.barrierless_guard = bool(barrierless_guard)
+        self.verify_barrierless_dense = bool(verify_barrierless_dense)
+        self.barrierless_dense_images = max(5, int(barrierless_dense_images))
+        self.barrierless_dense_tol = float(barrierless_dense_tol)
         self.verify_irc = bool(verify_irc)
         self.irc_disp = float(irc_disp)
         self.irc_max_steps = int(irc_max_steps)
         self.irc_fmax = float(irc_fmax) if irc_fmax is not None else None
+        self.irc_fire2_fallback = bool(irc_fire2_fallback)
+        self.irc_fallback_max_steps = max(1, int(irc_fallback_max_steps))
+        self.irc_site_shift_tol = float(irc_site_shift_tol)
         self.regenerate_failed_endpoints = bool(regenerate_failed_endpoints)
         self.regen_azimuths = max(1, int(regen_azimuths))
+        self.compute_vibrations = bool(compute_vibrations)
+        self.vib_states = vib_states_norm
+        self.vib_delta = float(vib_delta)
+        self.vib_temperature = float(vib_temperature)
+        self.vib_low_freq_cutoff_cm1 = (
+            float(vib_low_freq_cutoff_cm1)
+            if (vib_low_freq_cutoff_cm1 is not None and float(vib_low_freq_cutoff_cm1) > 0.0)
+            else None
+        )
+        self.vib_imag_tol_cm1 = float(vib_imag_tol_cm1)
+        self.vib_tighten_saddle = bool(vib_tighten_saddle)
+        self.vib_tighten_fmax = float(vib_tighten_fmax)
+        self.vib_tighten_max_steps = max(1, int(vib_tighten_max_steps))
+        self.vib_include_unverified = bool(vib_include_unverified)
         self.autobatch = bool(autobatch)
         self.max_memory_padding = float(max_memory_padding)
         self.memory_scales_with = (
@@ -1168,9 +1224,13 @@ class TorchSimEvaluator(UniversalEvaluator):
         scaler_override: Optional[float] = None,
         max_steps_override: Optional[int] = None,
         fmax_override: Optional[float] = None,
-    ) -> tuple[list[float], Optional[float]]:
-        """Relax a batch of ASE Atoms in-place and return (energies, estimated_scaler)."""
+        optimizer_override: Optional[Union[str, "Optimizer"]] = None,
+        return_fmax: bool = False,
+    ) -> Union[tuple[list[float], Optional[float]], tuple[list[float], Optional[float], list[float]]]:
+        """Relax a batch of ASE Atoms in-place and return (energies, estimated_scaler[, fmax_list])."""
         if not atoms_list:
+            if return_fmax:
+                return [], scaler_override, []
             return [], scaler_override
 
         eff_max_steps = self.max_steps if max_steps_override is None else int(max_steps_override)
@@ -1182,9 +1242,22 @@ class TorchSimEvaluator(UniversalEvaluator):
                 attach_calculator=not self.del_traj,
                 scaler_override=scaler_override,
             )
-            return [r["energy"] for r in sp_results], self.last_max_memory_scaler
+            e_list = [float(r["energy"]) for r in sp_results]
+            if return_fmax:
+                fm_list: list[float] = []
+                for at, r in zip(atoms_list, sp_results):
+                    f_arr = np.asarray(r["forces"], dtype=np.float64).copy()
+                    fixed = _extract_fixed_indices(at)
+                    if fixed:
+                        f_arr[fixed] = 0.0
+                    fm_list.append(
+                        float(np.linalg.norm(f_arr, axis=1).max()) if len(f_arr) else 0.0
+                    )
+                return e_list, self.last_max_memory_scaler, fm_list
+            return e_list, self.last_max_memory_scaler
 
         energies: list[Optional[float]] = [None] * len(atoms_list)
+        fmax_list: list[float] = [0.0] * len(atoms_list)
         static_indices: list[int] = []
         free_indices: list[int] = []
 
@@ -1205,8 +1278,17 @@ class TorchSimEvaluator(UniversalEvaluator):
             )
             for idx, res in zip(static_indices, sp_results):
                 energies[idx] = res["energy"]
+                fmax_list[idx] = 0.0
 
         if free_indices:
+            eff_opt = (
+                self._resolve_ts_optimizer()
+                if optimizer_override is None
+                else _parse_ts_optimizer(optimizer_override)
+            )
+            eff_init_kw = self.init_kwargs if optimizer_override is None else {}
+            eff_opt_kw = self.optimizer_kwargs if optimizer_override is None else {}
+
             free_atoms_all = [atoms_list[i] for i in free_indices]
             buckets = self._split_by_scaler_regime(
                 free_atoms_all, scaler_override=estimated_scaler
@@ -1257,14 +1339,14 @@ class TorchSimEvaluator(UniversalEvaluator):
                 final_state = ts.optimize(
                     state,
                     self.model,
-                    optimizer=self._resolve_ts_optimizer(),
+                    optimizer=eff_opt,
                     convergence_fn=generate_force_convergence_fn(eff_fmax),
                     max_steps=eff_max_steps,
                     steps_between_swaps=eff_swaps,
                     autobatcher=batcher,
                     pbar=self.pbar,
-                    init_kwargs=self.init_kwargs or None,
-                    **self.optimizer_kwargs,
+                    init_kwargs=eff_init_kw or None,
+                    **eff_opt_kw,
                 )
                 if isinstance(batcher, InFlightAutoBatcher):
                     self.last_max_memory_scaler = batcher.max_memory_scaler
@@ -1295,6 +1377,16 @@ class TorchSimEvaluator(UniversalEvaluator):
                     atoms.set_positions(positions_np[atom_offset : atom_offset + n_atoms])
                     e_val = float(energies_np[local_i])
                     energies[orig_i] = e_val
+                    if forces_np is not None:
+                        f_slice = forces_np[atom_offset : atom_offset + n_atoms].copy()
+                        fixed = _extract_fixed_indices(atoms)
+                        if fixed:
+                            f_slice[fixed] = 0.0
+                        fmax_list[orig_i] = (
+                            float(np.linalg.norm(f_slice, axis=1).max())
+                            if len(f_slice)
+                            else 0.0
+                        )
                     if not self.del_traj:
                         sp_kw: dict[str, Any] = {"energy": e_val}
                         if forces_np is not None:
@@ -1306,6 +1398,8 @@ class TorchSimEvaluator(UniversalEvaluator):
 
             self._clear_cuda_cache()
 
+        if return_fmax:
+            return [float(e) for e in energies], estimated_scaler, fmax_list
         return [float(e) for e in energies], estimated_scaler
 
     def _eval_atoms(self, atoms: Atoms, **kwargs) -> None:
@@ -1686,7 +1780,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                     next_tasks.append(task)
             active_tasks = next_tasks
 
-        # Batched multi-azimuth recovery for reactions that failed target graph match
+        # Batched multi-azimuth + surface-snapped recovery for reactions failing target graph match
         if need_azimuth_recovery:
             all_cands: list[Atoms] = []
             cand_slices: list[tuple[int, int]] = []
@@ -1696,6 +1790,14 @@ class TorchSimEvaluator(UniversalEvaluator):
                     self.dx + 0.5,
                     n_azimuths=self.regen_azimuths,
                     azimuth_offset_deg=30.0,
+                )
+                cands.extend(
+                    _generate_surface_snapped_split_candidates(
+                        task["ctx"],
+                        self.dx + 1.0,
+                        n_azimuths=self.regen_azimuths,
+                        azimuth_offset_deg=15.0,
+                    )
                 )
                 c0 = len(all_cands)
                 all_cands.extend(cands)
@@ -1956,6 +2058,22 @@ class TorchSimEvaluator(UniversalEvaluator):
             curv_out.append(float((-((f1 - f0) * n_t).sum() / self.dimer_dr).item()))
         return fmax_out, curv_out
 
+    @staticmethod
+    def _adsorbate_mic_rmsd(ref_atoms: Atoms, cand_atoms: Atoms) -> float:
+        """Compute minimum-image RMSD (A) of adsorbate atoms between two slabs."""
+        ads_idx = get_adsorbate_vib_indices(ref_atoms)
+        if not ads_idx:
+            return 0.0
+        dr = cand_atoms.get_positions()[ads_idx] - ref_atoms.get_positions()[ads_idx]
+        cell = ref_atoms.cell.array
+        pbc = np.asarray(ref_atoms.pbc, dtype=bool)
+        if pbc.any() and abs(np.linalg.det(cell)) > 1e-12:
+            inv_cell = np.linalg.inv(cell)
+            frac = dr @ inv_cell
+            frac[:, pbc] -= np.round(frac[:, pbc])
+            dr = frac @ cell
+        return float(np.sqrt(np.mean(np.sum(dr * dr, axis=1))))
+
     def _verify_ts_irc_batched(
         self,
         ts_atoms_list: list[Atoms],
@@ -1986,11 +2104,30 @@ class TorchSimEvaluator(UniversalEvaluator):
                 displaced_atoms.append(at)
 
         irc_fmax = self.fmax if self.irc_fmax is None else self.irc_fmax
-        irc_energies, _ = self._run_relax_batch(
+        irc_energies, _, irc_fmaxs = self._run_relax_batch(
             displaced_atoms,
             max_steps_override=self.irc_max_steps,
             fmax_override=irc_fmax,
+            return_fmax=True,
         )
+
+        # Fallback damped FIRE relaxation for any IRC endpoints that did not converge under L-BFGS
+        fallback_used = [False] * len(displaced_atoms)
+        if self.irc_fire2_fallback and self.max_steps >= 20:
+            unconv_idx = [k for k, fm in enumerate(irc_fmaxs) if fm >= irc_fmax]
+            if unconv_idx:
+                fb_atoms = [displaced_atoms[k] for k in unconv_idx]
+                fb_e, _, fb_fm = self._run_relax_batch(
+                    fb_atoms,
+                    max_steps_override=self.irc_fallback_max_steps,
+                    fmax_override=irc_fmax,
+                    optimizer_override=Optimizer.fire,
+                    return_fmax=True,
+                )
+                for loc_i, orig_k in enumerate(unconv_idx):
+                    irc_energies[orig_k] = fb_e[loc_i]
+                    irc_fmaxs[orig_k] = fb_fm[loc_i]
+                    fallback_used[orig_k] = True
 
         # Compute adsorbate connectivity signatures in parallel when atom_tags exist
         graph_jobs: list[tuple[Atoms, np.ndarray]] = []
@@ -2020,19 +2157,25 @@ class TorchSimEvaluator(UniversalEvaluator):
             is_sig, fs_sig = is_sigs[i], fs_sigs[i]
 
             e_drop_ok = (e_p <= e_ts + 0.05) and (e_m <= e_ts + 0.05)
+            at_is_side: Optional[Atoms] = None
+            at_fs_side: Optional[Atoms] = None
 
             if is_sig is not None and fs_sig is not None and is_sig != fs_sig:
                 if sig_p == is_sig and sig_m == fs_sig:
                     is_match, fs_match = True, True
                     e_is_side, e_fs_side = e_p, e_m
+                    at_is_side, at_fs_side = at_p, at_m
                 elif sig_m == is_sig and sig_p == fs_sig:
                     is_match, fs_match = True, True
                     e_is_side, e_fs_side = e_m, e_p
+                    at_is_side, at_fs_side = at_m, at_p
                 else:
                     is_match = is_sig in (sig_p, sig_m)
                     fs_match = fs_sig in (sig_p, sig_m)
                     e_is_side = e_p if sig_p == is_sig else (e_m if sig_m == is_sig else None)
                     e_fs_side = e_p if sig_p == fs_sig else (e_m if sig_m == fs_sig else None)
+                    at_is_side = at_p if sig_p == is_sig else (at_m if sig_m == is_sig else None)
+                    at_fs_side = at_p if sig_p == fs_sig else (at_m if sig_m == fs_sig else None)
                 connected = bool(is_match and fs_match and e_drop_ok)
             else:
                 # Geometric fallback for reactions without distinct adsorbate graph signatures
@@ -2054,22 +2197,244 @@ class TorchSimEvaluator(UniversalEvaluator):
                     is_match = d_p_is < d_ts_is + 0.1
                     fs_match = d_m_fs < d_ts_fs + 0.1
                     e_is_side, e_fs_side = e_p, e_m
+                    at_is_side, at_fs_side = at_p, at_m
                 else:
                     is_match = d_m_is < d_ts_is + 0.1
                     fs_match = d_p_fs < d_ts_fs + 0.1
                     e_is_side, e_fs_side = e_m, e_p
+                    at_is_side, at_fs_side = at_m, at_p
                 connected = bool(is_match and fs_match and e_drop_ok)
+
+            rmsd_is = (
+                round(self._adsorbate_mic_rmsd(is_list[i], at_is_side), 4)
+                if at_is_side is not None
+                else None
+            )
+            rmsd_fs = (
+                round(self._adsorbate_mic_rmsd(fs_list[i], at_fs_side), 4)
+                if at_fs_side is not None
+                else None
+            )
+            site_shifted = bool(
+                (rmsd_is is not None and rmsd_is > self.irc_site_shift_tol)
+                or (rmsd_fs is not None and rmsd_fs > self.irc_site_shift_tol)
+            )
+            irc_conv = bool((irc_fmaxs[idx_p] < irc_fmax) and (irc_fmaxs[idx_m] < irc_fmax))
 
             results.append(
                 {
                     "irc_connected": connected,
                     "irc_is_match": bool(is_match),
                     "irc_fs_match": bool(fs_match),
+                    "irc_converged": irc_conv,
+                    "irc_fallback_used": bool(fallback_used[idx_p] or fallback_used[idx_m]),
                     "irc_e_is_side": round(e_is_side, 5) if e_is_side is not None else None,
                     "irc_e_fs_side": round(e_fs_side, 5) if e_fs_side is not None else None,
+                    "irc_is_rmsd_A": rmsd_is,
+                    "irc_fs_rmsd_A": rmsd_fs,
+                    "irc_site_shifted": site_shifted,
                 }
             )
         return results
+
+    def _build_mini_dimer_diag(
+        self,
+        triple_frames: list[tuple[Atoms, Atoms, Atoms]],
+        triple_energies: list[tuple[float, float, float]],
+        mode_vectors: list[torch.Tensor],
+    ) -> dict[str, Any]:
+        """Build a 3-image ``neb_diag`` dict suitable for ``run_batched_improved_dimer``."""
+        band_pos: list[torch.Tensor] = []
+        band_energies: list[torch.Tensor] = []
+        band_tangents: list[torch.Tensor] = []
+        band_n_atoms: list[int] = []
+        band_n_images: list[int] = []
+        band_masses: list[torch.Tensor] = []
+        band_Z: list[torch.Tensor] = []
+        band_cells: list[torch.Tensor] = []
+        band_pbc: list[torch.Tensor] = []
+        band_sys_scalers: list[list[float]] = []
+
+        for (fr_prev, fr_peak, fr_next), (e0, e1, e2), n_vec in zip(
+            triple_frames, triple_energies, mode_vectors
+        ):
+            st3 = self._atoms_list_to_state(
+                [fr_prev, fr_peak, fr_next], include_constraints=False
+            )
+            na = len(fr_peak)
+            t_all = torch.zeros_like(st3.positions)
+            t_all[na : 2 * na] = n_vec.to(device=st3.device, dtype=st3.dtype)
+            sc3 = calculate_memory_scalers(
+                st3, memory_scales_with=self.memory_scales_with, cutoff=self.cutoff
+            )
+            band_pos.append(st3.positions)
+            band_energies.append(
+                torch.tensor([e0, e1, e2], device=st3.device, dtype=st3.dtype)
+            )
+            band_tangents.append(t_all)
+            band_n_atoms.append(na)
+            band_n_images.append(1)
+            band_masses.append(st3.masses)
+            band_Z.append(st3.atomic_numbers)
+            band_cells.append(st3.cell)
+            band_pbc.append(st3.pbc)
+            band_sys_scalers.append([float(v) for v in sc3])
+
+        return {
+            "band_pos": band_pos,
+            "band_energies": band_energies,
+            "band_tangents": band_tangents,
+            "band_n_atoms": band_n_atoms,
+            "band_n_images": band_n_images,
+            "band_masses": band_masses,
+            "band_Z": band_Z,
+            "band_cells": band_cells,
+            "band_pbc": band_pbc,
+            "band_sys_scalers": band_sys_scalers,
+        }
+
+    def _verify_barrierless_dense_batched(
+        self,
+        band_frames: list[list[Atoms]],
+        band_energies: list[list[float]],
+        is_list: list[Atoms],
+        bl_indices: list[int],
+        max_model_scaler: Optional[float],
+        eff_dimer_steps: int,
+    ) -> dict[int, dict[str, Any]]:
+        """High-density path scan for barrierless candidates; promotes hidden peaks to Dimer."""
+        if not bl_indices:
+            return {}
+
+        n_dense = self.barrierless_dense_images
+        dense_atoms: list[Atoms] = []
+        dense_slices: list[tuple[int, int]] = []
+        dense_full_frames: dict[int, list[Atoms]] = {}
+
+        for b in bl_indices:
+            frames = band_frames[b]
+            m_pts = len(frames)
+            pos_stack = np.stack([fr.get_positions() for fr in frames], axis=0)
+            seg_lens = [
+                float(np.linalg.norm(pos_stack[k + 1] - pos_stack[k]))
+                for k in range(m_pts - 1)
+            ]
+            cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
+            total_len = float(cum[-1])
+            s_targets = np.linspace(0.0, total_len, n_dense + 2)[1:-1]
+
+            interp_frames: list[Atoms] = [frames[0].copy()]
+            for s in s_targets:
+                if total_len <= 1e-12:
+                    pos_s = pos_stack[0].copy()
+                else:
+                    seg = int(np.searchsorted(cum, s, side="right")) - 1
+                    seg = max(0, min(m_pts - 2, seg))
+                    denom = max(float(cum[seg + 1] - cum[seg]), 1e-12)
+                    frac = (float(s) - float(cum[seg])) / denom
+                    pos_s = (1.0 - frac) * pos_stack[seg] + frac * pos_stack[seg + 1]
+                fr = frames[0].copy()
+                fr.set_positions(pos_s)
+                interp_frames.append(fr)
+            interp_frames.append(frames[-1].copy())
+            dense_full_frames[b] = interp_frames
+
+            c0 = len(dense_atoms)
+            dense_atoms.extend(interp_frames[1:-1])
+            dense_slices.append((c0, len(dense_atoms)))
+
+        sp_res = self._run_static_batch(dense_atoms, attach_calculator=False)
+
+        out: dict[int, dict[str, Any]] = {}
+        promote_b: list[int] = []
+        promote_triples: list[tuple[Atoms, Atoms, Atoms]] = []
+        promote_energies: list[tuple[float, float, float]] = []
+        promote_modes: list[torch.Tensor] = []
+
+        for b, (c0, c1) in zip(bl_indices, dense_slices):
+            e_is = float(band_energies[b][0])
+            e_fs = float(band_energies[b][-1])
+            e_ref = max(e_is, e_fs)
+            int_e = [float(sp_res[k]["energy"]) for k in range(c0, c1)]
+            peak_loc = int(np.argmax(int_e))
+            peak_e = int_e[peak_loc]
+            max_excess = peak_e - e_ref
+            info: dict[str, Any] = {
+                "barrierless_dense_checked": True,
+                "barrierless_dense_max_excess_eV": round(max_excess, 5),
+                "promoted_to_dimer": False,
+                "dimer_res": None,
+            }
+            if max_excess > self.barrierless_dense_tol:
+                full_f = dense_full_frames[b]
+                full_e = [e_is] + int_e + [e_fs]
+                pk = peak_loc + 1
+                fr_prev, fr_peak, fr_next = full_f[pk - 1], full_f[pk], full_f[pk + 1]
+                chord = fr_next.get_positions() - fr_prev.get_positions()
+                t_vec = torch.tensor(chord, device=self._torch_device, dtype=self.dtype)
+                fixed = _extract_fixed_indices(fr_peak)
+                if fixed:
+                    t_vec[fixed] = 0.0
+                tn = float(t_vec.norm().item())
+                if tn > 1e-12:
+                    t_vec = t_vec / tn
+                promote_b.append(b)
+                promote_triples.append((fr_prev, fr_peak, fr_next))
+                promote_energies.append((e_is, peak_e, e_fs))
+                promote_modes.append(t_vec)
+            out[b] = info
+
+        if promote_b:
+            mini_diag = self._build_mini_dimer_diag(
+                promote_triples, promote_energies, promote_modes
+            )
+            dimer_res_map = run_batched_improved_dimer(
+                mini_diag,
+                self.model,
+                [is_list[b] for b in promote_b],
+                band_indices=list(range(len(promote_b))),
+                max_steps=eff_dimer_steps,
+                fmax=self.fmax,
+                dR=self.dimer_dr,
+                max_rot=self.dimer_max_rot,
+                rot_f_tol=self.dimer_rot_f_tol,
+                maxstep=self.dimer_maxstep,
+                curvature_tol=self.curvature_tol,
+                barrier_tol=self.barrier_tol,
+                max_model_scaler=max_model_scaler,
+            )
+            for loc_i, orig_b in enumerate(promote_b):
+                d_res = dimer_res_map.get(loc_i)
+                if d_res is not None and not bool(d_res.get("is_barrierless", False)):
+                    out[orig_b]["promoted_to_dimer"] = True
+                    out[orig_b]["dimer_res"] = d_res
+
+        return out
+
+    def compute_vibrations_batched(
+        self,
+        atoms_list: Sequence[Atoms],
+        *,
+        delta: Optional[float] = None,
+        indices_list: Optional[Sequence[Sequence[int]]] = None,
+    ) -> list[dict[str, Any]]:
+        """Compute batched adsorbate-only finite-difference vibrations for a list of slabs.
+
+        Displaces only adsorbate atoms (``atom_tags == 1``, or unconstrained atoms
+        if absent) by ``+/- delta`` along x, y, z, evaluates all displaced
+        structures in one batched ``ts.static`` pass, and diagonalizes the
+        symmetrized mass-weighted Hessian.
+        """
+        if not atoms_list:
+            return []
+        eff_delta = self.vib_delta if delta is None else float(delta)
+        displaced, meta = build_fd_displacements(
+            atoms_list, delta=eff_delta, indices_list=indices_list
+        )
+        if not displaced:
+            return hessian_from_fd_forces(atoms_list, [], meta)
+        sp_results = self._run_static_batch(displaced, attach_calculator=False)
+        return hessian_from_fd_forces(atoms_list, sp_results, meta)
 
     def _run_ts_pipeline_once(
         self,
@@ -2082,6 +2447,7 @@ class TorchSimEvaluator(UniversalEvaluator):
         fs_sigs: list[Optional[tuple]],
         *,
         regenerated: bool = False,
+        hungarian_mode: str = "fragment_constrained",
     ) -> list[dict[str, Any]]:
         """Run full TS search + curvature + IRC validation pipeline for a batch of reactions."""
         n_bands = len(valid_rxns)
@@ -2452,6 +2818,44 @@ class TorchSimEvaluator(UniversalEvaluator):
                     converged_list[b] = fm_v < self.fmax
                     curv_list[b] = c_v
 
+        # High-density path check for barrierless candidates (detects hidden inter-image barriers)
+        bl_dense_map: dict[int, dict[str, Any]] = {}
+        if self.verify_barrierless_dense:
+            bl_indices = [b for b in range(n_bands) if is_barrierless_list[b]]
+            if bl_indices:
+                eff_scaler_bl = (
+                    self.max_memory_scaler
+                    if self.max_memory_scaler is not None
+                    else self.last_max_memory_scaler
+                )
+                bl_dense_map = self._verify_barrierless_dense_batched(
+                    band_frames,
+                    band_energies,
+                    is_list,
+                    bl_indices,
+                    eff_scaler_bl,
+                    eff_dimer_steps,
+                )
+                for b, bl_info in bl_dense_map.items():
+                    if bl_info.get("promoted_to_dimer") and bl_info.get("dimer_res") is not None:
+                        d_res = bl_info["dimer_res"]
+                        template = is_list[b]
+                        ts_frame = template.copy()
+                        ts_frame.set_positions(
+                            d_res["ts_positions"].detach().cpu().numpy()
+                        )
+                        ts_frame.calc = None
+                        ts_atoms_list[b] = ts_frame
+                        ts_energies_list[b] = float(d_res["ts_energy"])
+                        mode_vectors[b] = d_res["mode_vector"]
+                        is_barrierless_list[b] = False
+                        converged_list[b] = bool(d_res["converged"])
+                        fmax_list[b] = float(d_res["final_fmax"])
+                        curv_list[b] = d_res["curvature"]
+                        align_list[b] = float(d_res["mode_alignment"])
+                        disp_list[b] = float(d_res["disp_from_neb_A"])
+                        used_method_list[b] = "neb_dimer"
+
         # Batched two-sided IRC connection verification for all barrier-bearing bands
         irc_map: dict[int, dict[str, Any]] = {}
         if self.verify_irc:
@@ -2477,6 +2881,7 @@ class TorchSimEvaluator(UniversalEvaluator):
             c_val = curv_list[b]
             irc_info = irc_map.get(b, {})
             irc_conn = irc_info.get("irc_connected") if not is_bl else None
+            bl_info = bl_dense_map.get(b, {})
 
             reasons: list[str] = []
             if not fs_ok:
@@ -2518,12 +2923,21 @@ class TorchSimEvaluator(UniversalEvaluator):
                 "irc_connected": irc_conn,
                 "irc_is_match": irc_info.get("irc_is_match"),
                 "irc_fs_match": irc_info.get("irc_fs_match"),
+                "irc_converged": irc_info.get("irc_converged"),
+                "irc_fallback_used": irc_info.get("irc_fallback_used"),
                 "irc_e_is_side": irc_info.get("irc_e_is_side"),
                 "irc_e_fs_side": irc_info.get("irc_e_fs_side"),
+                "irc_is_rmsd_A": irc_info.get("irc_is_rmsd_A"),
+                "irc_fs_rmsd_A": irc_info.get("irc_fs_rmsd_A"),
+                "irc_site_shifted": irc_info.get("irc_site_shifted"),
+                "barrierless_dense_checked": bl_info.get("barrierless_dense_checked"),
+                "barrierless_dense_max_excess_eV": bl_info.get("barrierless_dense_max_excess_eV"),
+                "barrierless_dense_promoted": bl_info.get("promoted_to_dimer"),
                 "fs_graph_valid": fs_ok,
                 "n_images": int(n_images_per_band[b]),
                 "path_len_3N_A": round(float(path_lens[b]), 4),
                 "hungarian_saving_A": round(float(hung_savings[b]), 4),
+                "hungarian_mode": hungarian_mode if self.hungarian_matching else "disabled",
                 "regenerated": bool(regenerated),
                 "failure_reasons": reasons,
             }
@@ -2535,10 +2949,245 @@ class TorchSimEvaluator(UniversalEvaluator):
                     "neb_energies": band_energies[b],
                     "ts_atoms": ts_atoms_list[b],
                     "ts_energy": ts_energies_list[b],
+                    "mode_vector": mode_vectors[b],
                     "ts_validation": val_dict,
                 }
             )
         return outputs
+
+    def _attach_vibrations_and_thermo_batched(
+        self,
+        results: list[dict[str, Any]],
+        is_sigs: list[Optional[tuple]],
+        fs_sigs: list[Optional[tuple]],
+    ) -> None:
+        """Run batched adsorbate vibrations, optional TS tightening, and populate ``thermo``."""
+        n_bands = len(results)
+        if n_bands == 0:
+            return
+
+        do_vib = self.compute_vibrations and (self.vib_states != "none")
+        vib_rxn_indices = (
+            [
+                b
+                for b, res in enumerate(results)
+                if res["ts_validation"]["is_verified"] or self.vib_include_unverified
+            ]
+            if do_vib
+            else []
+        )
+
+        # Collect (band_idx, role) -> vib result
+        vib_map: dict[tuple[int, str], dict[str, Any]] = {}
+        if vib_rxn_indices:
+            vib_atoms: list[Atoms] = []
+            vib_keys: list[tuple[int, str]] = []
+            for b in vib_rxn_indices:
+                res = results[b]
+                is_bl = res["ts_validation"]["status"] == "barrierless_candidate"
+                if self.vib_states == "all":
+                    vib_atoms.append(res["is_atoms"])
+                    vib_keys.append((b, "is"))
+                    vib_atoms.append(res["fs_atoms"])
+                    vib_keys.append((b, "fs"))
+                if not is_bl:
+                    vib_atoms.append(res["ts_atoms"])
+                    vib_keys.append((b, "ts"))
+
+            if vib_atoms:
+                vib_out = self.compute_vibrations_batched(vib_atoms, delta=self.vib_delta)
+                for key, vres in zip(vib_keys, vib_out):
+                    vib_map[key] = vres
+
+            # Optional tightening pass for verified TS candidates showing a 2nd imaginary mode
+            # (e.g. flat surface rotation/translation mode still slightly negative at fmax=0.05)
+            if self.vib_tighten_saddle and self.max_steps >= 20:
+                tight_indices: list[int] = []
+                for b in vib_rxn_indices:
+                    res = results[b]
+                    val = res["ts_validation"]
+                    if val["status"] == "barrierless_candidate" or not val["is_verified"]:
+                        continue
+                    v_ts = vib_map.get((b, "ts"))
+                    if v_ts is None:
+                        continue
+                    freqs = np.sort(np.asarray(v_ts["freqs_cm1"], dtype=np.float64))
+                    sig_imag = freqs[freqs < -abs(self.vib_imag_tol_cm1)]
+                    if len(sig_imag) >= 2:
+                        tight_indices.append(b)
+
+                if tight_indices:
+                    eff_tight_fmax = min(self.vib_tighten_fmax, self.fmax)
+                    triples = [
+                        (
+                            results[b]["is_atoms"],
+                            results[b]["ts_atoms"],
+                            results[b]["fs_atoms"],
+                        )
+                        for b in tight_indices
+                    ]
+                    tri_e = [
+                        (
+                            float(results[b]["neb_energies"][0]),
+                            float(results[b]["ts_energy"]),
+                            float(results[b]["neb_energies"][-1]),
+                        )
+                        for b in tight_indices
+                    ]
+                    tri_modes = [results[b]["mode_vector"] for b in tight_indices]
+                    mini_diag = self._build_mini_dimer_diag(triples, tri_e, tri_modes)
+                    eff_scaler = (
+                        self.max_memory_scaler
+                        if self.max_memory_scaler is not None
+                        else self.last_max_memory_scaler
+                    )
+                    tight_dimer = run_batched_improved_dimer(
+                        mini_diag,
+                        self.model,
+                        [results[b]["is_atoms"] for b in tight_indices],
+                        band_indices=list(range(len(tight_indices))),
+                        max_steps=self.vib_tighten_max_steps,
+                        fmax=eff_tight_fmax,
+                        dR=self.dimer_dr,
+                        max_rot=self.dimer_max_rot,
+                        rot_f_tol=self.dimer_rot_f_tol,
+                        maxstep=self.dimer_maxstep,
+                        curvature_tol=self.curvature_tol,
+                        barrier_tol=self.barrier_tol,
+                        max_model_scaler=eff_scaler,
+                    )
+
+                    cand_b: list[int] = []
+                    cand_ts_atoms: list[Atoms] = []
+                    cand_modes: list[torch.Tensor] = []
+                    cand_e: list[float] = []
+                    cand_dres: list[dict[str, Any]] = []
+                    for loc_i, orig_b in enumerate(tight_indices):
+                        d_res = tight_dimer.get(loc_i)
+                        if d_res is None or bool(d_res.get("is_barrierless", False)):
+                            continue
+                        fm_new = float(d_res["final_fmax"])
+                        c_new = d_res["curvature"]
+                        if (
+                            math.isfinite(fm_new)
+                            and fm_new < self.fmax
+                            and c_new is not None
+                            and c_new < -self.curvature_tol
+                        ):
+                            ts_new = results[orig_b]["is_atoms"].copy()
+                            ts_new.set_positions(
+                                d_res["ts_positions"].detach().cpu().numpy()
+                            )
+                            ts_new.calc = None
+                            cand_b.append(orig_b)
+                            cand_ts_atoms.append(ts_new)
+                            cand_modes.append(d_res["mode_vector"])
+                            cand_e.append(float(d_res["ts_energy"]))
+                            cand_dres.append(d_res)
+
+                    if cand_b:
+                        new_vibs = self.compute_vibrations_batched(
+                            cand_ts_atoms, delta=self.vib_delta
+                        )
+                        irc_new_list = (
+                            self._verify_ts_irc_batched(
+                                cand_ts_atoms,
+                                cand_modes,
+                                cand_e,
+                                [results[b]["is_atoms"] for b in cand_b],
+                                [results[b]["fs_atoms"] for b in cand_b],
+                                [is_sigs[b] for b in cand_b],
+                                [fs_sigs[b] for b in cand_b],
+                            )
+                            if self.verify_irc
+                            else [{"irc_connected": True} for _ in cand_b]
+                        )
+                        for orig_b, ts_new, mode_new, e_new, d_res, v_new, irc_new in zip(
+                            cand_b,
+                            cand_ts_atoms,
+                            cand_modes,
+                            cand_e,
+                            cand_dres,
+                            new_vibs,
+                            irc_new_list,
+                        ):
+                            if self.verify_irc and not bool(irc_new.get("irc_connected")):
+                                continue
+                            old_freqs = np.sort(
+                                np.asarray(vib_map[(orig_b, "ts")]["freqs_cm1"], dtype=np.float64)
+                            )
+                            new_freqs = np.sort(
+                                np.asarray(v_new["freqs_cm1"], dtype=np.float64)
+                            )
+                            old_sig = int(np.sum(old_freqs < -abs(self.vib_imag_tol_cm1)))
+                            new_sig = int(np.sum(new_freqs < -abs(self.vib_imag_tol_cm1)))
+                            old_i2 = abs(float(old_freqs[1])) if len(old_freqs) >= 2 and old_freqs[1] < 0 else 0.0
+                            new_i2 = abs(float(new_freqs[1])) if len(new_freqs) >= 2 and new_freqs[1] < 0 else 0.0
+                            if new_sig < old_sig or (new_sig == old_sig and new_i2 < old_i2):
+                                results[orig_b]["ts_atoms"] = ts_new
+                                results[orig_b]["ts_energy"] = e_new
+                                results[orig_b]["mode_vector"] = mode_new
+                                vib_map[(orig_b, "ts")] = v_new
+                                val = results[orig_b]["ts_validation"]
+                                val["fmax"] = round(float(d_res["final_fmax"]), 5)
+                                val["curvature"] = round(float(d_res["curvature"]), 5)
+                                val["vib_tightened"] = True
+                                if self.verify_irc:
+                                    val["irc_connected"] = irc_new.get("irc_connected")
+                                    val["irc_converged"] = irc_new.get("irc_converged")
+                                    val["irc_is_rmsd_A"] = irc_new.get("irc_is_rmsd_A")
+                                    val["irc_fs_rmsd_A"] = irc_new.get("irc_fs_rmsd_A")
+                                    val["irc_site_shifted"] = irc_new.get("irc_site_shifted")
+
+        # Assemble rxn.thermo for every reaction and enforce 1st-order saddle check on TS
+        for b, res in enumerate(results):
+            val = res["ts_validation"]
+            is_bl = val["status"] == "barrierless_candidate"
+            e_is = float(res["neb_energies"][0])
+            e_fs = float(res["neb_energies"][-1])
+            e_ts = float(res["ts_energy"])
+
+            v_is = vib_map.get((b, "is"))
+            v_fs = vib_map.get((b, "fs"))
+            v_ts = vib_map.get((b, "ts"))
+
+            thermo_dict = compute_reaction_thermo(
+                E_is=e_is,
+                E_fs=e_fs,
+                E_ts=e_ts,
+                freqs_is=v_is["freqs_cm1"] if v_is is not None else None,
+                freqs_fs=v_fs["freqs_cm1"] if v_fs is not None else None,
+                freqs_ts=v_ts["freqs_cm1"] if v_ts is not None else None,
+                T=self.vib_temperature,
+                low_freq_cutoff_cm1=self.vib_low_freq_cutoff_cm1,
+                imag_tol_cm1=self.vib_imag_tol_cm1,
+                is_barrierless=is_bl,
+                vib_delta_A=self.vib_delta if (v_is or v_fs or v_ts) else None,
+                hessian_asym_rel={
+                    "is": v_is["hessian_asym_rel"] if v_is is not None else None,
+                    "fs": v_fs["hessian_asym_rel"] if v_fs is not None else None,
+                    "ts": v_ts["hessian_asym_rel"] if v_ts is not None else None,
+                },
+            )
+            res["thermo"] = thermo_dict
+
+            st_ts = thermo_dict["states"].get("ts")
+            if st_ts is not None:
+                val["vib_checked"] = True
+                val["n_imag_ts"] = st_ts["n_imag"]
+                val["n_significant_imag_ts"] = st_ts["n_significant_imag"]
+                val["imag1_cm1"] = st_ts["imag1_cm1"]
+                val["imag2_cm1"] = st_ts["imag2_cm1"]
+                val["is_first_order_saddle"] = st_ts["is_first_order_saddle"]
+                val["is_higher_order_saddle"] = st_ts["is_higher_order_saddle"]
+                val["hessian_asym_rel_ts"] = st_ts["hessian_asym_rel"]
+                if st_ts["is_higher_order_saddle"]:
+                    if "higher_order_saddle" not in val["failure_reasons"]:
+                        val["failure_reasons"].append("higher_order_saddle")
+                    val["status"] = "unverified"
+                    val["is_verified"] = False
+            else:
+                val["vib_checked"] = bool(is_bl and (v_is is not None or v_fs is not None))
 
     def _eval_reaction_batch(
         self, reactions: list[ElementaryReaction], **kwargs
@@ -2656,6 +3305,15 @@ class TorchSimEvaluator(UniversalEvaluator):
                 peak_idx = int(np.argmax(energies))
                 rxn.ts_atoms = frames[peak_idx].copy()
                 rxn.e_ts = self._calc_ts_energy(max(energies), rxn)
+                rxn.thermo = compute_reaction_thermo(
+                    E_is=energies[0],
+                    E_fs=energies[-1],
+                    E_ts=max(energies),
+                    T=self.vib_temperature,
+                    low_freq_cutoff_cm1=self.vib_low_freq_cutoff_cm1,
+                    imag_tol_cm1=self.vib_imag_tol_cm1,
+                    is_barrierless=False,
+                )
                 rxn.ts_validation = {
                     "status": "unverified",
                     "is_verified": False,
@@ -2681,9 +3339,47 @@ class TorchSimEvaluator(UniversalEvaluator):
             is_sigs,
             fs_sigs,
             regenerated=False,
+            hungarian_mode="fragment_constrained",
         )
 
-        # 5. One automatic multi-azimuth endpoint regeneration round for failed reactions
+        # 4.5 Adsorbate-wide same-element Hungarian fallback for reactions that failed
+        # despite having a valid target FS connectivity graph (e.g. H-atom swap during relaxation)
+        if self.hungarian_matching and self.hungarian_wide_fallback:
+            wide_indices: list[int] = []
+            for b, res in enumerate(results):
+                val = res["ts_validation"]
+                if (
+                    (not val["is_verified"])
+                    and bool(val.get("fs_graph_valid", False))
+                    and frag_groups_list[b] is not None
+                ):
+                    _, wide_sav = match_identical_adsorbate_atoms(
+                        raw_is_list[b], raw_fs_list[b], fragment_groups=None
+                    )
+                    if wide_sav > 0.05:
+                        wide_indices.append(b)
+            if wide_indices:
+                wide_results = self._run_ts_pipeline_once(
+                    [valid_rxns[b] for b in wide_indices],
+                    [raw_is_list[b] for b in wide_indices],
+                    [raw_fs_list[b] for b in wide_indices],
+                    [None for _ in wide_indices],
+                    [fs_graph_valid_list[b] for b in wide_indices],
+                    [is_sigs[b] for b in wide_indices],
+                    [fs_sigs[b] for b in wide_indices],
+                    regenerated=False,
+                    hungarian_mode="adsorbate_wide_fallback",
+                )
+                for orig_b, r_new in zip(wide_indices, wide_results):
+                    old_v = results[orig_b]["ts_validation"]
+                    new_v = r_new["ts_validation"]
+                    better = new_v["is_verified"] or (
+                        len(new_v["failure_reasons"]) < len(old_v["failure_reasons"])
+                    )
+                    if better:
+                        results[orig_b] = r_new
+
+        # 5. One automatic multi-azimuth (+ surface-snapped) endpoint regeneration round
         if self.regenerate_failed_endpoints and not reuse_states:
             failed_indices = [
                 b
@@ -2702,6 +3398,15 @@ class TorchSimEvaluator(UniversalEvaluator):
                         n_azimuths=self.regen_azimuths,
                         azimuth_offset_deg=30.0,
                     )
+                    if not results[b]["ts_validation"].get("fs_graph_valid", True):
+                        cands.extend(
+                            _generate_surface_snapped_split_candidates(
+                                meta["ctx"],
+                                self.dx + 1.0,
+                                n_azimuths=self.regen_azimuths,
+                                azimuth_offset_deg=15.0,
+                            )
+                        )
                     c0 = len(all_cands)
                     all_cands.extend(cands)
                     cand_slices.append((c0, len(all_cands)))
@@ -2765,6 +3470,7 @@ class TorchSimEvaluator(UniversalEvaluator):
                         regen_is_sigs,
                         regen_fs_sigs,
                         regenerated=True,
+                        hungarian_mode="fragment_constrained",
                     )
                     for orig_b, r_new, gr_new, side in zip(
                         regen_orig_idx, regen_results, regen_graphs, regen_sides
@@ -2784,12 +3490,16 @@ class TorchSimEvaluator(UniversalEvaluator):
                                 rxn.is_atoms = r_new["is_atoms"].copy()
                                 rxn.is_graph = gr_new
 
-        # 6. Write final verified/annotated results onto CARE reaction objects
+        # 6. Batched adsorbate vibrations, 1st-order saddle check, and local-slab thermodynamics
+        self._attach_vibrations_and_thermo_batched(results, is_sigs, fs_sigs)
+
+        # 7. Write final verified/annotated results onto CARE reaction objects
         for rxn, res in zip(valid_rxns, results):
             rxn.neb_images = res["neb_images"]
             rxn.neb_energies = res["neb_energies"]
             rxn.ts_atoms = res["ts_atoms"]
             rxn.ts_validation = res["ts_validation"]
+            rxn.thermo = res.get("thermo")
             rxn.e_ts = self._calc_ts_energy(float(res["ts_energy"]), rxn)
 
         self._clear_cuda_cache()
